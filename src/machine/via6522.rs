@@ -70,8 +70,12 @@ pub struct Via {
     t2_armed: bool,
     /// After T1C-H / T2C-H is written the counter holds for one clock before it starts counting.
     t1_hold: bool,
-    /// The T1 interrupt flag appears one clock after the counter underflows.
-    t1_flag_pending: bool,
+    /// The IRQ output is registered: it follows an interrupt flag a clock after the flag sets, but drops
+    /// as soon as the flag is cleared.
+    irq_q: bool,
+    /// The T1 flag was set on this very clock: a write to T1C-H, T1L-H or IFR cannot clear it (a read
+    /// can). Seen in the scarybeasts VIA tests (I2).
+    t1_justhit: bool,
     t2_hold: bool,
     pb6_was_high: bool,
 
@@ -115,7 +119,8 @@ impl Via {
             t2_latch_low: 0xFF,
             t2_armed: false,
             t1_hold: false,
-            t1_flag_pending: false,
+            irq_q: false,
+            t1_justhit: false,
             t2_hold: false,
             pb6_was_high: true,
             shift_register: 0,
@@ -154,7 +159,7 @@ impl Via {
 
     /// The IRQ output: asserted while any enabled interrupt flag is set.
     pub fn irq(&self) -> bool {
-        self.flags & self.enables & 0x7F != 0
+        self.irq_q && self.flags & self.enables & 0x7F != 0
     }
 
     /// What the chip drives on port A pins configured as outputs (the pins as a whole are
@@ -249,6 +254,8 @@ impl Via {
 
     /// Advance one 1 MHz clock.
     pub fn tick(&mut self) {
+        self.irq_q = self.flags & self.enables & 0x7F != 0;
+        self.t1_justhit = false;
         if self.ca2_pulse {
             self.ca2_pulse = false;
             self.ca2_out = true;
@@ -258,10 +265,18 @@ impl Via {
         self.tick_shift();
     }
 
-    fn tick_timer1(&mut self) {
-        if std::mem::take(&mut self.t1_flag_pending) {
-            self.flags |= irq::TIMER1;
+    fn set_t1_flag(&mut self) {
+        self.flags |= irq::TIMER1;
+        self.t1_justhit = true;
+    }
+
+    fn clear_t1_flag_by_write(&mut self) {
+        if !self.t1_justhit {
+            self.flags &= !irq::TIMER1;
         }
+    }
+
+    fn tick_timer1(&mut self) {
         if self.t1_hold {
             self.t1_hold = false;
             return;
@@ -274,7 +289,7 @@ impl Via {
         if self.t1_counter == 0 {
             let free = self.aux_control & ACR_T1_FREE_RUN != 0;
             if self.t1_armed {
-                self.t1_flag_pending = true;
+                self.set_t1_flag();
                 if free {
                     self.pb7_level = !self.pb7_level;
                 } else {
@@ -417,14 +432,14 @@ impl Via {
                 self.t1_hold = true;
                 self.t1_armed = true;
                 self.t1_reload_pending = false;
-                self.flags &= !irq::TIMER1;
+                self.clear_t1_flag_by_write();
                 if self.aux_control & ACR_T1_PB7 != 0 {
                     self.pb7_level = false;
                 }
             }
             0x7 => {
                 self.t1_latch = (self.t1_latch & 0x00FF) | ((value as u16) << 8);
-                self.flags &= !irq::TIMER1;
+                self.clear_t1_flag_by_write();
             }
             0x8 => self.t2_latch_low = value,
             0x9 => {
@@ -447,7 +462,15 @@ impl Via {
                 self.peripheral_control = value;
                 self.apply_output_modes();
             }
-            0xD => self.flags &= !(value & 0x7F),
+            0xD => {
+                let keep = if self.t1_justhit {
+                    self.flags & irq::TIMER1
+                } else {
+                    0
+                };
+                self.flags &= !(value & 0x7F);
+                self.flags |= keep;
+            }
             0xE => {
                 if value & irq::ANY != 0 {
                     self.enables |= value & 0x7F;
@@ -567,9 +590,9 @@ mod tests {
     }
 
     #[test]
-    fn timer1_one_shot_interrupt_flag_appears_n_plus_3_clocks_after_the_write() {
-        // One clock of hold after the write, N clocks to count down to zero, one to underflow and
-        // one more for the flag (agrees with jsbeeb's TestTimings expectations).
+    fn timer1_one_shot_irq_asserts_n_plus_3_clocks_after_the_write() {
+        // One clock of hold after the write, N clocks to count down to zero, one to underflow (the flag
+        // sets) and one more for the registered IRQ output.
         let mut via = Via::new();
         via.write(IER, 0xC0);
         via.write(T1C_L, 10);
@@ -663,6 +686,13 @@ mod tests {
         via.write(T2C_H, 0);
         run(&mut via, 6);
         assert!(!via.irq());
+        run(&mut via, 1);
+        assert_eq!(
+            via.read(IFR) & 0x20,
+            0x20,
+            "flag set N+2 clocks after the write"
+        );
+        assert!(!via.irq(), "the IRQ output follows a clock later");
         run(&mut via, 1);
         assert!(via.irq());
         via.write(IFR, 0x20);
