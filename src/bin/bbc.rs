@@ -23,6 +23,8 @@ const CROP_Y: usize = 16;
 const CROP_W: usize = 640;
 const CROP_H: usize = 288;
 const FRAME_SECONDS: f64 = 0.02;
+/// Frames the MOS takes to reach its prompt (3 s) before `--run` text is typed.
+const BOOT_FRAMES: u32 = 150;
 
 struct Options {
     roms: PathBuf,
@@ -94,9 +96,6 @@ fn build_machine(o: &Options) -> Result<Bbc, String> {
         bbc.insert_tape(&std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?)?;
     }
     bbc.reset();
-    if let Some(text) = &o.run {
-        bbc.type_text(text);
-    }
     Ok(bbc)
 }
 
@@ -116,13 +115,17 @@ struct App {
     held: std::collections::HashMap<egui::Key, (u8, Option<bool>)>,
     shift_applied: bool,
     ctrl_applied: bool,
+    /// `--run` text, typed once the MOS has finished starting (a key held at power-on is read as
+    /// SHIFT-BREAK, which skips the disc filing system's start-up).
+    pending_run: Option<String>,
+    frames: u32,
     audio: Option<AudioOutput>,
     paused: bool,
     message: String,
 }
 
 impl App {
-    fn new(bbc: Bbc, mute: bool) -> Self {
+    fn new(bbc: Bbc, mute: bool, run: Option<String>) -> Self {
         let audio = if mute { None } else { AudioOutput::new().ok() };
         let mut app = App {
             bbc,
@@ -132,6 +135,8 @@ impl App {
             held: Default::default(),
             shift_applied: false,
             ctrl_applied: false,
+            pending_run: run,
+            frames: 0,
             audio,
             paused: false,
             message: String::new(),
@@ -290,6 +295,12 @@ impl App {
         }
         while self.owed >= FRAME_SECONDS {
             self.bbc.run_frame();
+            self.frames += 1;
+            if self.frames == BOOT_FRAMES
+                && let Some(text) = self.pending_run.take()
+            {
+                self.bbc.type_text(&text);
+            }
             self.owed -= FRAME_SECONDS;
             if let Some(a) = &self.audio {
                 let samples = self.bbc.bus.sound.take_samples();
@@ -378,11 +389,11 @@ fn main() {
             .with_title("BBC Micro"),
         ..Default::default()
     };
-    let mute = options.mute;
+    let (mute, run) = (options.mute, options.run.clone());
     if let Err(e) = eframe::run_native(
         "BBC Micro",
         native,
-        Box::new(move |_| Ok(Box::new(App::new(bbc, mute)))),
+        Box::new(move |_| Ok(Box::new(App::new(bbc, mute, run)))),
     ) {
         eprintln!("bbc: {e}");
     }
