@@ -11,6 +11,7 @@ cargo test --release                       # ~190 tests; ones needing roms/disks
 cargo fmt --all --check && cargo clippy --all-targets -- -D warnings   # also with --no-default-features (CI)
 cargo run --release --bin bbc -- --disc disks/X.ssd --run '*EXEC !BOOT\n'
 cargo run --release --example play -- DISC 'TEXT' FRAMES out.ppm       # headless run + PPM screenshot
+./scripts/fetch_testdata.sh            # public timing discs into testdata/ext (tests/timing.rs)
 ./scripts/check_coverage.sh                # per-module floors in coverage-floors.txt (uses the fast tests only)
 ```
 ROMs in `roms/` (`Os12.rom`, `basic2.rom`, `DFS-0.9.rom`), discs in `disks/`, tapes in `tapes/`: all git-ignored.

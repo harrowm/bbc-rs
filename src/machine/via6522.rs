@@ -68,6 +68,11 @@ pub struct Via {
     t2_counter: u16,
     t2_latch_low: u8,
     t2_armed: bool,
+    /// After T1C-H / T2C-H is written the counter holds for one clock before it starts counting.
+    t1_hold: bool,
+    /// The T1 interrupt flag appears one clock after the counter underflows.
+    t1_flag_pending: bool,
+    t2_hold: bool,
     pb6_was_high: bool,
 
     shift_register: u8,
@@ -109,6 +114,9 @@ impl Via {
             t2_counter: 0xFFFF,
             t2_latch_low: 0xFF,
             t2_armed: false,
+            t1_hold: false,
+            t1_flag_pending: false,
+            t2_hold: false,
             pb6_was_high: true,
             shift_register: 0,
             shift_count: 0,
@@ -251,6 +259,13 @@ impl Via {
     }
 
     fn tick_timer1(&mut self) {
+        if std::mem::take(&mut self.t1_flag_pending) {
+            self.flags |= irq::TIMER1;
+        }
+        if self.t1_hold {
+            self.t1_hold = false;
+            return;
+        }
         if self.t1_reload_pending {
             self.t1_counter = self.t1_latch;
             self.t1_reload_pending = false;
@@ -259,7 +274,7 @@ impl Via {
         if self.t1_counter == 0 {
             let free = self.aux_control & ACR_T1_FREE_RUN != 0;
             if self.t1_armed {
-                self.flags |= irq::TIMER1;
+                self.t1_flag_pending = true;
                 if free {
                     self.pb7_level = !self.pb7_level;
                 } else {
@@ -267,14 +282,19 @@ impl Via {
                     self.pb7_level = true;
                 }
             }
-            if free {
-                self.t1_reload_pending = true;
-            }
+            // The counter reloads from the latches on every underflow, one-shot or free-running; in
+            // one-shot mode only the flag and PB7 are suppressed after the first. (Measured against a
+            // real BBC by jsbeeb's TestTimings.)
+            self.t1_reload_pending = true;
         }
         self.t1_counter = self.t1_counter.wrapping_sub(1);
     }
 
     fn tick_timer2(&mut self) {
+        if self.t2_hold {
+            self.t2_hold = false;
+            return;
+        }
         if self.aux_control & ACR_T2_PULSE_COUNT != 0 {
             let high = self.input_b & 0x40 != 0;
             let falling = self.pb6_was_high && !high;
@@ -394,6 +414,7 @@ impl Via {
             0x5 => {
                 self.t1_latch = (self.t1_latch & 0x00FF) | ((value as u16) << 8);
                 self.t1_counter = self.t1_latch;
+                self.t1_hold = true;
                 self.t1_armed = true;
                 self.t1_reload_pending = false;
                 self.flags &= !irq::TIMER1;
@@ -408,6 +429,7 @@ impl Via {
             0x8 => self.t2_latch_low = value,
             0x9 => {
                 self.t2_counter = ((value as u16) << 8) | self.t2_latch_low as u16;
+                self.t2_hold = true;
                 self.t2_armed = true;
                 self.flags &= !irq::TIMER2;
             }
@@ -545,12 +567,14 @@ mod tests {
     }
 
     #[test]
-    fn timer1_one_shot_interrupts_n_plus_1_cycles_after_the_write() {
+    fn timer1_one_shot_interrupt_flag_appears_n_plus_3_clocks_after_the_write() {
+        // One clock of hold after the write, N clocks to count down to zero, one to underflow and
+        // one more for the flag (checked against a real BBC by jsbeeb's TestTimings).
         let mut via = Via::new();
         via.write(IER, 0xC0);
         via.write(T1C_L, 10);
         via.write(T1C_H, 0);
-        run(&mut via, 10);
+        run(&mut via, 12);
         assert!(!via.irq());
         run(&mut via, 1);
         assert!(via.irq());
@@ -568,7 +592,7 @@ mod tests {
         via.write(IER, 0xC0);
         via.write(T1C_L, 10);
         via.write(T1C_H, 0);
-        run(&mut via, 11);
+        run(&mut via, 13);
         assert!(via.irq());
         via.read(T1C_L);
         run(&mut via, 11);
@@ -597,9 +621,38 @@ mod tests {
         via.write(T1C_H, 0);
         assert_eq!(via.read(ORB) & 0x80, 0);
         run(&mut via, 5);
+        assert_eq!(via.read(ORB) & 0x80, 0);
+        run(&mut via, 1);
         assert_eq!(via.read(ORB) & 0x80, 0x80);
         run(&mut via, 6);
         assert_eq!(via.read(ORB) & 0x80, 0);
+    }
+
+    #[test]
+    fn the_counter_holds_for_a_clock_after_the_high_byte_is_written() {
+        let mut via = Via::new();
+        via.write(T2C_L, 9);
+        via.write(T2C_H, 0);
+        assert_eq!(via.read(T2C_L), 9);
+        run(&mut via, 1);
+        assert_eq!(via.read(T2C_L), 9, "held for one clock");
+        run(&mut via, 1);
+        assert_eq!(via.read(T2C_L), 8);
+    }
+
+    #[test]
+    fn a_one_shot_timer1_keeps_cycling_from_its_latch_without_new_interrupts() {
+        let mut via = Via::new();
+        via.write(IER, 0xC0);
+        via.write(T1C_L, 4);
+        via.write(T1C_H, 0);
+        run(&mut via, 7);
+        assert!(via.irq());
+        via.read(T1C_L);
+        run(&mut via, 40);
+        assert!(!via.irq(), "only one interrupt in one-shot mode");
+        // The counter was reloaded from the latch on each underflow, so it stays small.
+        assert!(via.read(T1C_H) == 0 && via.read(T1C_L) <= 4);
     }
 
     #[test]
@@ -608,7 +661,7 @@ mod tests {
         via.write(IER, 0xA0);
         via.write(T2C_L, 5);
         via.write(T2C_H, 0);
-        run(&mut via, 5);
+        run(&mut via, 6);
         assert!(!via.irq());
         run(&mut via, 1);
         assert!(via.irq());

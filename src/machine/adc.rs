@@ -2,7 +2,7 @@
 //!
 //! Writing `FEC0` starts a conversion of the channel in bits 0-1 (bit 3 selects 8-bit rather than
 //! 12-bit, taking about 4 ms or 40 ms). The end-of-conversion line goes to CB1 of the system VIA.
-//! Reading `FEC0` gives the status, `FEC1` the high byte and `FEC2` the low byte of the result.
+//! Reading `FEC0` gives the status (bit 7 busy, bit 6 complete), `FEC1` the high byte and `FEC2` the low byte of the result.
 //! Joystick positions are set from outside (default centre). Values are 16-bit, 0x8000 = centre.
 
 use serde::{Deserialize, Serialize};
@@ -50,8 +50,10 @@ impl Adc {
     pub fn read(&mut self, addr: u16) -> u8 {
         match addr & 3 {
             0 => {
+                // Bit 7: converting. Bit 6: conversion complete (the MOS's 100 Hz routine does
+                // `BIT &FEC0 : BVS` and only reads the result when this is set).
                 let busy = if self.busy { 0x80 } else { 0 };
-                let done = if self.busy { 0x40 } else { 0 };
+                let done = if self.busy { 0 } else { 0x40 };
                 busy | done | ((self.result >> 12) as u8 & 0x30) | self.channel
             }
             1 => (self.result >> 8) as u8,
@@ -119,11 +121,11 @@ mod tests {
     fn status_shows_busy_and_channel() {
         let mut a = Adc::new();
         a.write(0, 3);
-        assert_eq!(a.read(0) & 0x83, 0x83);
+        assert_eq!(a.read(0) & 0xC3, 0x83, "busy: bit 7 set, bit 6 clear");
         for _ in 0..8000 {
             a.tick();
         }
-        assert_eq!(a.read(0) & 0x80, 0);
+        assert_eq!(a.read(0) & 0xC0, 0x40, "done: bit 6 set, bit 7 clear");
         assert_eq!(a.read(0) & 3, 3);
         assert_eq!(a.read(3), 0);
     }

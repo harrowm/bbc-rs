@@ -43,15 +43,6 @@ pub const ROM_SIZE: usize = 0x4000;
 /// 2 MHz ticks in one 50 Hz PAL frame (312 lines of 64 microseconds).
 pub const TICKS_PER_FRAME: u64 = 312 * 64 * 2;
 
-/// Ticks (2 MHz) between the 6845's vsync ending and the system VIA seeing it.
-///
-/// **Calibrated, not measured from hardware.** Elite changes mode from a timer started by the vsync
-/// interrupt, and only looks right if the mode change lands in the horizontal blanking between the
-/// last line of its viewport and the first line of the dashboard. With no delay it lands in the
-/// visible part of the last viewport line and clips its right-hand border; 26 ticks (13 us) puts it
-/// in the blanking, with the palette loop that follows finishing before the dashboard. See `docs/verify.md`.
-pub const VSYNC_IRQ_DELAY: u8 = 26;
-
 /// Everything on the CPU's bus.
 pub struct BbcBus {
     pub ram: Vec<u8>,
@@ -67,10 +58,6 @@ pub struct BbcBus {
     pub fdc: Fdc8271,
     nmi_edge: bool,
     fdc_nmi_was: bool,
-    /// What the system VIA's CA1 is heading for, and how many ticks until it gets there (see
-    /// [`VSYNC_IRQ_DELAY`]).
-    ca1_target: bool,
-    ca1_delay: u8,
     /// The addressable latch (IC32), bit n = output n.
     pub latch: u8,
     /// Joystick fire buttons: bit 0 = button 0 (PB4), bit 1 = button 1 (PB5). 1 = pressed.
@@ -101,8 +88,6 @@ impl BbcBus {
             fdc: Fdc8271::new(),
             nmi_edge: false,
             fdc_nmi_was: false,
-            ca1_target: false,
-            ca1_delay: 0,
             latch: 0,
             fire: 0,
             cycles: 0,
@@ -130,23 +115,11 @@ impl BbcBus {
     // ---- Time -------------------------------------------------------------------------------
 
     /// Advance every chip by one 2 MHz tick.
-    /// CA1 follows the 6845's vsync, [`VSYNC_IRQ_DELAY`] ticks late.
-    fn update_ca1(&mut self) {
-        if self.video.vsync_active != self.ca1_target {
-            self.ca1_target = self.video.vsync_active;
-            self.ca1_delay = VSYNC_IRQ_DELAY;
-        }
-        if self.ca1_delay > 0 {
-            self.ca1_delay -= 1;
-            if self.ca1_delay == 0 {
-                self.sysvia.set_ca1(self.ca1_target);
-            }
-        }
-    }
-
     pub fn tick(&mut self) {
         self.cycles += 1;
         if self.cycles & 1 == 0 {
+            // The VIA samples CA1 (the 6845's vsync) on its own 1 MHz clock.
+            self.sysvia.set_ca1(self.video.vsync_active);
             self.sysvia.tick();
             self.uservia.tick();
             self.fdc.tick();
@@ -161,7 +134,6 @@ impl BbcBus {
         self.tick_tape();
         if self.video.ula.crtc_fast_clock() || self.cycles & 1 == 0 {
             self.video.tick(&self.ram);
-            self.update_ca1();
         }
         self.sysvia.set_cb1(self.adc.eoc_level);
         self.sysvia.set_ca2(self.keyboard_interrupt());
@@ -301,8 +273,17 @@ impl BbcBus {
         }
     }
 
-    fn is_1mhz(addr: u16) -> bool {
+    /// FRED, JIM and SHEILA: the memory-mapped I/O page.
+    fn is_io(addr: u16) -> bool {
         (0xFC00..0xFF00).contains(&addr)
+    }
+
+    /// Devices on the 1 MHz bus stretch the CPU cycle (to 2 or 3 ticks, depending on phase): FRED and
+    /// JIM, the CRTC, ACIA, serial ULA and STATID (`FE00-FE1F`), both VIAs (`FE40-FE7F`) and the ADC
+    /// (`FEC0-FEDF`). The video ULA, ROMSEL, 8271, Econet and the Tube run at 2 MHz.
+    /// (BeebWiki, "Cycle stretching"; the Advanced User Guide, p.443.)
+    fn is_1mhz(addr: u16) -> bool {
+        matches!(addr, 0xFC00..=0xFE1F | 0xFE40..=0xFE7F | 0xFEC0..=0xFEDF)
     }
 
     pub fn irq_line(&self) -> bool {
@@ -312,8 +293,11 @@ impl BbcBus {
 
 impl Bus for BbcBus {
     fn read(&mut self, addr: u16) -> u8 {
-        if Self::is_1mhz(addr) {
-            self.sync_1mhz();
+        if Self::is_io(addr) {
+            let slow = Self::is_1mhz(addr);
+            if slow {
+                self.sync_1mhz();
+            }
             self.tick();
             let v = if addr >= 0xFE00 {
                 self.sheila_read(addr)
@@ -323,7 +307,9 @@ impl Bus for BbcBus {
             if let Some(t) = self.io_trace.as_mut() {
                 t.push((self.cycles, addr, v, false));
             }
-            self.tick();
+            if slow {
+                self.tick();
+            }
             v
         } else {
             self.tick();
@@ -332,8 +318,11 @@ impl Bus for BbcBus {
     }
 
     fn write(&mut self, addr: u16, value: u8) {
-        if Self::is_1mhz(addr) {
-            self.sync_1mhz();
+        if Self::is_io(addr) {
+            let slow = Self::is_1mhz(addr);
+            if slow {
+                self.sync_1mhz();
+            }
             self.tick();
             if addr >= 0xFE00 {
                 self.sheila_write(addr, value);
@@ -341,7 +330,9 @@ impl Bus for BbcBus {
             if let Some(t) = self.io_trace.as_mut() {
                 t.push((self.cycles, addr, value, true));
             }
-            self.tick();
+            if slow {
+                self.tick();
+            }
         } else {
             self.tick();
             if addr < 0x8000 {
