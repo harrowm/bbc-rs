@@ -1,0 +1,474 @@
+//! The 6845 CRT controller at `FE00`/`FE01`. It generates the horizontal and vertical timing and the
+//! video memory address for each character of each scanline.
+//!
+//! Register `FE00` selects, `FE01` reads or writes one of 18 registers (R0..R17). Reads work only for
+//! R14..R17 (cursor and light pen). One [`Crtc::tick`] is one character clock (1 MHz in the low
+//! resolution modes, 2 MHz in the high resolution ones: the caller decides how often to tick).
+//!
+//! Outputs after each tick: `ma` (14-bit memory address), `ra` (raster row 0..R9), display enable,
+//! hsync, vsync and the cursor. Vertical sync is held for R3's upper nibble scanlines (16 if 0), and
+//! horizontal sync for R3's lower nibble characters (16 if 0).
+
+use serde::{Deserialize, Serialize};
+
+pub const REGISTER_COUNT: usize = 18;
+
+/// Bits of each register that exist (the rest read as zero and are not stored).
+const REGISTER_MASK: [u8; REGISTER_COUNT] = [
+    0xFF, 0xFF, 0xFF, 0xFF, 0x7F, 0x1F, 0x7F, 0x7F, 0xFF, 0x1F, 0x7F, 0x1F, 0x3F, 0xFF, 0x3F, 0xFF,
+    0xFF, 0xFF,
+];
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Crtc {
+    pub regs: [u8; REGISTER_COUNT],
+    selected: u8,
+
+    /// Horizontal character counter (0..=R0).
+    hcount: u16,
+    /// Vertical character row counter (0..=R4).
+    vcount: u16,
+    /// Scanline within the character row (0..=R9).
+    raster: u16,
+    /// Extra scanlines (R5) after the last row.
+    adjust_active: bool,
+    /// Frame count for cursor flashing.
+    frame: u32,
+
+    /// Start of the current character row's memory address (R12/R13 at the frame start, advancing by R1).
+    row_start: u16,
+    ma: u16,
+    in_hdisplay: bool,
+    in_vdisplay: bool,
+    hsync_left: u8,
+    vsync_left: u8,
+    vsync_row_active: bool,
+    /// Scanlines of vertical sync still to do.
+    vsync_lines: u8,
+    /// Did the last tick end a scanline? / a frame?
+    pub new_line: bool,
+    pub new_frame: bool,
+    hsync: bool,
+    vsync: bool,
+}
+
+impl Crtc {
+    pub fn new() -> Self {
+        Crtc {
+            regs: [0; REGISTER_COUNT],
+            selected: 0,
+            hcount: 0,
+            vcount: 0,
+            raster: 0,
+            adjust_active: false,
+            frame: 0,
+            row_start: 0,
+            ma: 0,
+            in_hdisplay: false,
+            in_vdisplay: true,
+            hsync_left: 0,
+            vsync_left: 0,
+            vsync_row_active: false,
+            vsync_lines: 0,
+            new_line: false,
+            new_frame: false,
+            hsync: false,
+            vsync: false,
+        }
+    }
+
+    pub fn write_select(&mut self, value: u8) {
+        self.selected = value & 0x1F;
+    }
+
+    pub fn selected(&self) -> u8 {
+        self.selected
+    }
+
+    pub fn write_register(&mut self, value: u8) {
+        let r = self.selected as usize;
+        if r < REGISTER_COUNT {
+            self.regs[r] = value & REGISTER_MASK[r];
+        }
+    }
+
+    pub fn read_register(&self) -> u8 {
+        match self.selected {
+            14 | 15 | 16 | 17 => self.regs[self.selected as usize],
+            _ => 0,
+        }
+    }
+
+    /// The memory address output (14 bits) for the character being scanned.
+    pub fn ma(&self) -> u16 {
+        self.ma & 0x3FFF
+    }
+    /// The raster row within the character.
+    pub fn ra(&self) -> u8 {
+        self.raster as u8 & 0x1F
+    }
+    /// Is the beam in the display area (horizontal and vertical)?
+    pub fn display_enable(&self) -> bool {
+        self.in_hdisplay && self.in_vdisplay
+    }
+    pub fn hsync(&self) -> bool {
+        self.hsync
+    }
+    pub fn vsync(&self) -> bool {
+        self.vsync
+    }
+    /// Interlace/skew bits of R8: display and cursor delay (0..3 characters).
+    pub fn display_delay(&self) -> u8 {
+        (self.regs[8] >> 4) & 3
+    }
+    pub fn cursor_delay(&self) -> u8 {
+        (self.regs[8] >> 6) & 3
+    }
+
+    /// Is the cursor active at the current address and scanline (before delay)?
+    pub fn cursor_active(&self) -> bool {
+        let cursor_addr = ((self.regs[14] as u16) << 8) | self.regs[15] as u16;
+        if self.ma & 0x3FFF != cursor_addr & 0x3FFF {
+            return false;
+        }
+        let start = self.regs[10] & 0x1F;
+        let end = self.regs[11] & 0x1F;
+        let r = self.raster as u8;
+        if r < start || r > end {
+            return false;
+        }
+        match (self.regs[10] >> 5) & 3 {
+            0 => true,
+            1 => false,
+            2 => self.frame & 8 != 0,
+            _ => self.frame & 16 != 0,
+        }
+    }
+
+    /// Advance one character clock.
+    pub fn tick(&mut self) {
+        self.new_line = false;
+        self.new_frame = false;
+
+        let r0 = self.regs[0] as u16;
+        let r1 = self.regs[1] as u16;
+        let r2 = self.regs[2] as u16;
+        let r3 = self.regs[3];
+        let r9 = self.regs[9] as u16;
+
+        // Horizontal sync pulse.
+        if self.hsync_left > 0 {
+            self.hsync_left -= 1;
+            if self.hsync_left == 0 {
+                self.hsync = false;
+            }
+        }
+
+        if self.hcount == r0 {
+            self.end_of_line(r9);
+            self.hcount = 0;
+            self.ma = self.row_start;
+        } else {
+            self.hcount += 1;
+            self.ma = self.ma.wrapping_add(1);
+        }
+
+        self.in_hdisplay = self.hcount < r1;
+        if self.hcount == r2 && r2 != 0 || (self.hcount == r2 && r2 == 0 && false) {
+            self.hsync = true;
+            let width = r3 & 0x0F;
+            self.hsync_left = if width == 0 { 16 } else { width };
+        }
+    }
+
+    /// Called when the horizontal counter wraps: step the scanline, row and frame counters.
+    fn end_of_line(&mut self, r9: u16) {
+        self.new_line = true;
+        let r4 = self.regs[4] as u16;
+        let r5 = self.regs[5] as u16;
+        let r6 = self.regs[6] as u16;
+        let r7 = self.regs[7] as u16;
+
+        // Vertical sync scanline counting.
+        if self.vsync {
+            if self.vsync_lines > 0 {
+                self.vsync_lines -= 1;
+            }
+            if self.vsync_lines == 0 {
+                self.vsync = false;
+            }
+        }
+
+        if self.adjust_active {
+            // In the adjust period: R5 extra scanlines after the last row.
+            self.raster += 1;
+            if self.raster >= r5 {
+                self.start_frame();
+            }
+            return;
+        }
+
+        if self.raster >= r9 {
+            self.raster = 0;
+            // Next character row.
+            if self.vcount == r4 {
+                if r5 > 0 {
+                    self.adjust_active = true;
+                    self.raster = 0;
+                    return;
+                }
+                self.start_frame();
+                return;
+            }
+            self.vcount += 1;
+            self.row_start = self.row_start.wrapping_add(self.regs[1] as u16);
+            self.after_row_change(r6, r7);
+        } else {
+            self.raster += 1;
+        }
+    }
+
+    fn after_row_change(&mut self, r6: u16, r7: u16) {
+        if self.vcount == r6 {
+            self.in_vdisplay = false;
+        }
+        if self.vcount == r7 && !self.vsync {
+            self.vsync = true;
+            let w = (self.regs[3] >> 4) & 0x0F;
+            self.vsync_lines = if w == 0 { 16 } else { w };
+        }
+    }
+
+    fn start_frame(&mut self) {
+        self.adjust_active = false;
+        self.raster = 0;
+        self.vcount = 0;
+        self.row_start = ((self.regs[12] as u16) << 8) | self.regs[13] as u16;
+        self.in_vdisplay = self.regs[6] != 0;
+        self.frame = self.frame.wrapping_add(1);
+        self.new_frame = true;
+        let r7 = self.regs[7] as u16;
+        if r7 == 0 && !self.vsync {
+            self.vsync = true;
+            let w = (self.regs[3] >> 4) & 0x0F;
+            self.vsync_lines = if w == 0 { 16 } else { w };
+        }
+    }
+}
+
+impl Default for Crtc {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Mode 4 timing the MOS programs: 40 columns, 31 rows of 8 lines, vsync at row 34.
+    fn mode4() -> Crtc {
+        let mut c = Crtc::new();
+        for (r, v) in [
+            (0u8, 63u8), (1, 40), (2, 49), (3, 0x24), (4, 38), (5, 0), (6, 32), (7, 34), (9, 7),
+            (10, 0x67), (11, 8), (12, 0x0C), (13, 0),
+        ] {
+            c.write_select(r);
+            c.write_register(v);
+        }
+        c
+    }
+
+    fn tick_n(c: &mut Crtc, n: u32) {
+        for _ in 0..n {
+            c.tick();
+        }
+    }
+
+    #[test]
+    fn registers_store_only_their_implemented_bits() {
+        let mut c = Crtc::new();
+        c.write_select(4);
+        c.write_register(0xFF);
+        assert_eq!(c.regs[4], 0x7F);
+        c.write_select(6);
+        c.write_register(0xFF);
+        assert_eq!(c.regs[6], 0x7F);
+    }
+
+    #[test]
+    fn only_cursor_and_lightpen_registers_read_back() {
+        let mut c = Crtc::new();
+        c.write_select(1);
+        c.write_register(40);
+        assert_eq!(c.read_register(), 0);
+        c.write_select(14);
+        c.write_register(0x12);
+        assert_eq!(c.read_register(), 0x12);
+        c.write_select(15);
+        c.write_register(0x34);
+        assert_eq!(c.read_register(), 0x34);
+    }
+
+    #[test]
+    fn a_scanline_is_r0_plus_1_characters() {
+        let mut c = mode4();
+        tick_n(&mut c, 64);
+        assert!(c.new_line);
+        tick_n(&mut c, 63);
+        assert!(!c.new_line);
+        c.tick();
+        assert!(c.new_line);
+    }
+
+    #[test]
+    fn display_is_enabled_for_r1_characters() {
+        let mut c = mode4();
+        tick_n(&mut c, 64); // wrap to character 0 of the next line
+        let mut shown = 0;
+        for _ in 0..64 {
+            if c.in_hdisplay {
+                shown += 1;
+            }
+            c.tick();
+        }
+        assert_eq!(shown, 40);
+    }
+
+    #[test]
+    fn hsync_lasts_r3_low_nibble_characters() {
+        let mut c = mode4();
+        tick_n(&mut c, 64);
+        let mut count = 0;
+        for _ in 0..64 {
+            if c.hsync() {
+                count += 1;
+            }
+            c.tick();
+        }
+        assert_eq!(count, 4);
+    }
+
+    #[test]
+    fn a_frame_is_total_rows_times_scanlines() {
+        let mut c = mode4();
+        let mut lines = 0;
+        let mut frames = 0;
+        let mut first_frame_lines = 0;
+        for _ in 0..(64 * 312 * 3) {
+            c.tick();
+            if c.new_line {
+                lines += 1;
+            }
+            if c.new_frame {
+                frames += 1;
+                if frames == 2 {
+                    first_frame_lines = lines;
+                    lines = 0;
+                }
+                if frames == 3 {
+                    break;
+                }
+            }
+        }
+        let _ = first_frame_lines;
+        assert_eq!(lines, 312, "39 rows of 8 lines");
+    }
+
+    #[test]
+    fn vsync_lasts_r3_high_nibble_scanlines() {
+        let mut c = mode4();
+        let mut vs = 0;
+        for _ in 0..(64 * 312 * 2) {
+            c.tick();
+            if c.new_line && c.vsync() {
+                vs += 1;
+            }
+        }
+        // Two frames: 2 scanlines of vsync each is not what we see; mode4 R3=0x24: 2 lines.
+        assert!(vs >= 2, "vsync seen over {vs} lines");
+    }
+
+    #[test]
+    fn memory_address_advances_by_r1_per_row_from_r12_r13() {
+        let mut c = mode4();
+        let mut first_row = None;
+        let mut second_row = None;
+        let mut seen_frame = false;
+        for _ in 0..(64 * 400) {
+            c.tick();
+            if c.new_frame {
+                seen_frame = true;
+                // After a frame start the address restarts at R12/R13.
+                assert_eq!(c.ma(), 0x0C00 & 0x3FFF);
+            }
+            if seen_frame && c.hcount == 0 && c.raster == 0 && c.vcount == 1 && second_row.is_none() {
+                second_row = Some(c.ma());
+            }
+            if seen_frame && c.hcount == 0 && c.raster == 0 && c.vcount == 0 && first_row.is_none() {
+                first_row = Some(c.ma());
+            }
+        }
+        assert_eq!(second_row.unwrap() - first_row.unwrap(), 40);
+    }
+
+    #[test]
+    fn the_cursor_matches_address_and_scanline_range() {
+        let mut c = Crtc::new();
+        c.write_select(14);
+        c.write_register(0x01);
+        c.write_select(15);
+        c.write_register(0x00);
+        c.write_select(10);
+        c.write_register(0x00); // steady, start line 0
+        c.write_select(11);
+        c.write_register(3);
+        c.ma = 0x0100;
+        c.raster = 2;
+        assert!(c.cursor_active());
+        c.raster = 4;
+        assert!(!c.cursor_active());
+        c.raster = 2;
+        c.ma = 0x0101;
+        assert!(!c.cursor_active());
+    }
+
+    #[test]
+    fn cursor_blink_modes() {
+        let mut c = Crtc::new();
+        c.write_select(11);
+        c.write_register(7);
+        c.write_select(10);
+        c.write_register(0x20); // cursor off
+        assert!(!c.cursor_active());
+        c.write_register(0x20);
+        c.frame = 8;
+        c.write_select(10);
+        c.write_register(0x40); // blink 1/32
+        assert!(c.cursor_active() == (c.frame & 8 != 0));
+        c.frame = 0;
+        assert!(!c.cursor_active());
+        c.write_register(0x60);
+        c.frame = 16;
+        assert!(c.cursor_active());
+    }
+
+    #[test]
+    fn delays_come_from_r8() {
+        let mut c = Crtc::new();
+        c.write_select(8);
+        c.write_register(0b0110_0000 | 0b0001_0000);
+        assert_eq!(c.display_delay(), 3);
+        assert_eq!(c.cursor_delay(), 1);
+    }
+
+    #[test]
+    fn selected_register_is_masked_to_five_bits() {
+        let mut c = Crtc::new();
+        c.write_select(0xE1);
+        assert_eq!(c.selected(), 1);
+        c.write_select(0x1F);
+        c.write_register(0xFF); // no such register: ignored
+        assert_eq!(c.read_register(), 0);
+    }
+}

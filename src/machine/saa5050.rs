@@ -1,0 +1,317 @@
+//! The SAA5050 teletext character generator (mode 7).
+//!
+//! Each byte from video memory is a character (0x20-0x7F) or a control code (0x00-0x1F, which
+//! arrive with bit 7 set from the 6845's point of view: the chip uses the low seven bits). Control
+//! codes set colours, mosaic graphics, flashing, double height, background and "hold graphics".
+//! They occupy a cell (shown as a space, or the held graphic character) and take effect from the
+//! *next* cell on the line, except that the new-background and some others act as documented.
+//!
+//! Cells are 6 pixels wide by 10 scanlines; a CRTC row of 19 raster lines maps onto the 10 glyph
+//! lines. Glyph shapes come from the 6847 font (`font.rs`): *(verify)* lower case looks like upper.
+
+use super::font::{FONT, GLYPH_HEIGHT};
+
+pub const CELL_WIDTH: usize = 12; // output pixels per character cell (6 pixels, doubled)
+pub const GLYPH_LINES: usize = 10;
+
+#[derive(Clone, Debug)]
+struct State {
+    fg: u8,
+    bg: u8,
+    graphics: bool,
+    separated: bool,
+    flash: bool,
+    conceal: bool,
+    double: bool,
+    hold: bool,
+    held: u8,
+}
+
+impl State {
+    fn new() -> Self {
+        State { fg: 7, bg: 0, graphics: false, separated: false, flash: false, conceal: false,
+                double: false, hold: false, held: 0x20 }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Teletext {
+    state: State,
+    /// Did the previous character row contain a double height character? Then this row shows the
+    /// bottom halves of its double-height characters.
+    prev_row_double: bool,
+    row_has_double: bool,
+    /// Frame counter for flash (set by the caller each frame).
+    pub flash_phase: bool,
+}
+
+impl Teletext {
+    pub fn new() -> Self {
+        Teletext { state: State::new(), prev_row_double: false, row_has_double: false, flash_phase: true }
+    }
+
+    /// Start of a scanline: attributes reset to white alpha on black.
+    pub fn start_line(&mut self) {
+        self.state = State::new();
+    }
+
+    /// Start of a character row (raster line 0): remember whether the row just finished was double.
+    pub fn start_row(&mut self) {
+        self.prev_row_double = self.row_has_double;
+        self.row_has_double = false;
+    }
+
+    /// Frame start: forget row state.
+    pub fn start_frame(&mut self) {
+        self.prev_row_double = false;
+        self.row_has_double = false;
+    }
+
+    /// Render one cell for raster line `line` (0..GLYPH_LINES). Returns 12 RGB pixels.
+    pub fn render(&mut self, code: u8, line: usize) -> [u32; CELL_WIDTH] {
+        let c = code & 0x7F;
+        let st = &mut self.state;
+        let bg = super::videoula::rgb(st.bg);
+        let mut out = [bg; CELL_WIDTH];
+
+        if c < 0x20 {
+            // Control code: the cell shows a space, or the held mosaic if hold is on.
+            let mut shown = 0x20u8;
+            let held_graphic = st.hold && st.graphics;
+            if held_graphic {
+                shown = st.held;
+            }
+            // "Set-at" codes take effect after this cell; "set-after" take effect now.
+            let separated_before = st.separated;
+            match c {
+                0x01..=0x07 => {
+                    st.graphics = false;
+                    st.fg = c;
+                    st.conceal = false;
+                }
+                0x08 => st.flash = true,
+                0x09 => st.flash = false,
+                0x0C => st.double = false,
+                0x0D => {
+                    st.double = true;
+                    self.row_has_double = true;
+                }
+                0x11..=0x17 => {
+                    st.graphics = true;
+                    st.fg = c & 7;
+                    st.conceal = false;
+                }
+                0x18 => st.conceal = true,
+                0x19 => st.separated = false,
+                0x1A => st.separated = true,
+                0x1C => st.bg = 0,
+                0x1D => st.bg = st.fg,
+                0x1E => st.hold = true,
+                0x1F => st.hold = false,
+                _ => {}
+            }
+            if held_graphic {
+                let sep = separated_before;
+                return mosaic(shown, line, sep, st.fg, bg, st.flash && !self.flash_phase);
+            }
+            let _ = shown;
+            return out;
+        }
+
+        let fg = super::videoula::rgb(st.fg);
+        let hidden = st.conceal || (st.flash && !self.flash_phase);
+        if st.graphics && (c & 0x20 != 0 || c >= 0x60) && c != 0x20 | 0x00 && !(0x40..0x60).contains(&c) {
+            st.held = c;
+            return mosaic(c, line, st.separated, st.fg, bg, hidden);
+        }
+        if st.graphics {
+            // Blast-through capitals in graphics mode.
+            st.held = c;
+        }
+        if hidden {
+            return out;
+        }
+        // Alphanumeric glyph, double height if requested.
+        let mut gline = line;
+        if st.double {
+            self.row_has_double = true;
+            let half = if self.prev_row_double { 5 } else { 0 };
+            gline = half + line / 2;
+        }
+        let font_index = if c >= 0x60 { (c - 0x20 - 0x20) as usize } else { (c - 0x20) as usize };
+        let glyph_char = (font_index + 32) & 63;
+        let _ = glyph_char;
+        let ch = match c {
+            0x20..=0x3F => (c - 0x20 + 32) as usize,      // space .. ?
+            0x40..=0x5F => (c - 0x40) as usize,           // @ A-Z [ \ ] ^ _
+            0x60..=0x7F => ((c - 0x60 + 0x00) as usize) & 31, // lower case shown as upper
+            _ => 32,
+        };
+        let row = (gline + 2).min(GLYPH_HEIGHT - 1);
+        let bits = FONT[ch * GLYPH_HEIGHT + row];
+        if gline < 9 {
+            for px in 0..CELL_WIDTH {
+                let col = px / 2; // 6 source pixels
+                if col >= 1 && col <= 6 {
+                    let bit = 7 - col; // font columns 1..=6 of 8
+                    if bits >> bit & 1 != 0 {
+                        out[px] = fg;
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+impl Default for Teletext {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A 2x3 mosaic cell. Code bits: 0 top-left, 1 top-right, 2 mid-left, 3 mid-right, 4 bottom-left,
+/// 6 bottom-right.
+fn mosaic(code: u8, line: usize, separated: bool, fg: u8, bg: u32, hidden: bool) -> [u32; CELL_WIDTH] {
+    let mut out = [bg; CELL_WIDTH];
+    if hidden {
+        return out;
+    }
+    let colour = super::videoula::rgb(fg);
+    let band = match line {
+        0..=2 => 0,
+        3..=6 => 1,
+        _ => 2,
+    };
+    // Last line of each band is blank when separated.
+    let band_end = matches!(line, 2 | 6 | 9);
+    if separated && band_end {
+        return out;
+    }
+    let (left_bit, right_bit) = match band {
+        0 => (0, 1),
+        1 => (2, 3),
+        _ => (4, 6),
+    };
+    let left = code >> left_bit & 1 != 0;
+    let right = code >> right_bit & 1 != 0;
+    for (px, slot) in out.iter_mut().enumerate() {
+        let is_left = px < 6;
+        let on = if is_left { left } else { right };
+        // separated: one pixel column (2 output px) blank at the right of each half.
+        let gap = separated && (px % 6) >= 5 - 0 && false;
+        let narrow = separated && (px % 6 >= 4);
+        if on && !gap && !narrow {
+            *slot = colour;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WHITE: u32 = 0xFFFFFF;
+
+    fn any(row: &[u32; CELL_WIDTH], colour: u32) -> bool {
+        row.iter().any(|&p| p == colour)
+    }
+
+    #[test]
+    fn a_space_is_all_background() {
+        let mut t = Teletext::new();
+        for line in 0..GLYPH_LINES {
+            assert!(t.render(0x20, line).iter().all(|&p| p == 0));
+        }
+    }
+
+    #[test]
+    fn a_letter_draws_white_pixels_by_default() {
+        let mut t = Teletext::new();
+        let lit: usize = (0..GLYPH_LINES).map(|l| t.render(b'A', l).iter().filter(|&&p| p == WHITE).count()).sum();
+        assert!(lit > 10);
+    }
+
+    #[test]
+    fn colour_code_changes_following_characters_only_on_that_line() {
+        let mut t = Teletext::new();
+        t.start_line();
+        let _ = t.render(0x81, 4); // alpha red: its own cell stays blank
+        assert!(any(&t.render(b'H', 4), 0xFF0000));
+        t.start_line();
+        assert!(any(&t.render(b'H', 4), WHITE), "attributes reset at the start of each line");
+    }
+
+    #[test]
+    fn mosaic_graphics_fill_sixels() {
+        let mut t = Teletext::new();
+        let _ = t.render(0x91, 0); // graphics red
+        let row = t.render(0x21, 0); // top-left sixel only
+        assert!(row[..6].iter().all(|&p| p == 0xFF0000));
+        assert!(row[6..].iter().all(|&p| p == 0));
+        let row = t.render(0x21, 5); // middle band: nothing
+        assert!(row.iter().all(|&p| p == 0));
+    }
+
+    #[test]
+    fn separated_graphics_leave_gaps() {
+        let mut t = Teletext::new();
+        let _ = t.render(0x97, 0);
+        let _ = t.render(0x9A, 0);
+        let row = t.render(0x3F, 0);
+        assert!(row.iter().any(|&p| p == 0));
+        assert!(row.iter().any(|&p| p == WHITE));
+        assert!(t.render(0x3F, 2).iter().all(|&p| p == 0), "last line of a band is blank");
+    }
+
+    #[test]
+    fn new_background_takes_the_foreground_colour() {
+        let mut t = Teletext::new();
+        let _ = t.render(0x84, 0); // blue text
+        let _ = t.render(0x9D, 0); // new background = blue
+        assert!(t.render(0x20, 3).iter().all(|&p| p == 0x0000FF));
+        let _ = t.render(0x9C, 0); // black background
+        assert!(t.render(0x20, 3).iter().all(|&p| p == 0));
+    }
+
+    #[test]
+    fn flashing_text_disappears_in_the_off_phase() {
+        let mut t = Teletext::new();
+        let _ = t.render(0x88, 0);
+        t.flash_phase = false;
+        assert!((0..GLYPH_LINES).all(|l| t.render(b'A', l).iter().all(|&p| p == 0)));
+        t.flash_phase = true;
+        assert!((0..GLYPH_LINES).any(|l| any(&t.render(b'A', l), WHITE)));
+    }
+
+    #[test]
+    fn concealed_text_is_hidden() {
+        let mut t = Teletext::new();
+        let _ = t.render(0x98, 0);
+        assert!((0..GLYPH_LINES).all(|l| t.render(b'A', l).iter().all(|&p| p == 0)));
+    }
+
+    #[test]
+    fn double_height_shows_top_then_bottom_half() {
+        let mut t = Teletext::new();
+        t.start_row();
+        let _ = t.render(0x8D, 0);
+        let top: Vec<_> = (0..GLYPH_LINES).map(|l| t.render(b'O', l)).collect();
+        t.start_line();
+        t.start_row(); // next row: bottom halves
+        let _ = t.render(0x8D, 0);
+        let bottom: Vec<_> = (0..GLYPH_LINES).map(|l| t.render(b'O', l)).collect();
+        assert_ne!(top, bottom);
+    }
+
+    #[test]
+    fn hold_graphics_repeats_the_last_mosaic_in_control_cells() {
+        let mut t = Teletext::new();
+        let _ = t.render(0x91, 0);
+        let _ = t.render(0x7F, 0); // full block held
+        let _ = t.render(0x9E, 0); // hold
+        let row = t.render(0x92, 0); // control cell shows the held block
+        assert!(row.iter().any(|&p| p != 0));
+    }
+}
