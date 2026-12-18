@@ -174,7 +174,7 @@ impl Crtc {
         }
 
         self.in_hdisplay = self.hcount < r1;
-        if self.hcount == r2 && r2 != 0 || (self.hcount == r2 && r2 == 0 && false) {
+        if self.hcount == r2 {
             self.hsync = true;
             let width = r3 & 0x0F;
             self.hsync_left = if width == 0 { 16 } else { width };
@@ -224,7 +224,9 @@ impl Crtc {
             self.row_start = self.row_start.wrapping_add(self.regs[1] as u16);
             self.after_row_change(r6, r7);
         } else {
-            self.raster += 1;
+            // Interlace sync and video (R8 bits 0-1 = 11) steps the raster address by two.
+            let step = if self.regs[8] & 3 == 3 { 2 } else { 1 };
+            self.raster += step;
         }
     }
 
@@ -460,6 +462,34 @@ mod tests {
         c.write_register(0b0110_0000 | 0b0001_0000);
         assert_eq!(c.display_delay(), 3);
         assert_eq!(c.cursor_delay(), 1);
+    }
+
+    #[test]
+    fn interlace_sync_and_video_steps_the_raster_by_two() {
+        // MODE 7: R9 = 18 gives ten lines per row, 31 rows + 2 adjust lines = 312.
+        let mut c = Crtc::new();
+        for (r, v) in [(0u8, 63u8), (1, 40), (2, 51), (3, 0x24), (4, 30), (5, 2), (6, 25), (7, 28), (8, 0x93), (9, 18)] {
+            c.write_select(r);
+            c.write_register(v);
+        }
+        let mut lines = 0;
+        let mut frames = 0;
+        for _ in 0..(64 * 312 * 4) {
+            c.tick();
+            if c.new_line {
+                lines += 1;
+            }
+            if c.new_frame {
+                frames += 1;
+                if frames == 2 {
+                    lines = 0;
+                }
+                if frames == 3 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(lines, 312);
     }
 
     #[test]
