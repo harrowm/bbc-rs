@@ -61,6 +61,11 @@ impl Sn76489 {
         }
     }
 
+    /// Change the output sample rate (the audio device's).
+    pub fn set_sample_rate(&mut self, rate: f64) {
+        self.ticks_per_sample = 2_000_000.0 / rate;
+    }
+
     pub fn write(&mut self, value: u8) {
         if value & 0x80 != 0 {
             self.latched = (value >> 4) & 7;

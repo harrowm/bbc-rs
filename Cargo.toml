@@ -13,6 +13,9 @@ exclude = ["roms", "disks", "tapes", "testdata", "scripts", "plan.md", "CLAUDE.m
 m6502 = { version = "0.4", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["use-std"] }
+eframe = { version = "0.37", optional = true }
+cpal = { version = "0.18", optional = true }
+rfd = { version = "0.18", optional = true }
 flate2 = "1.1.11"
 
 [profile.release]
@@ -24,3 +27,13 @@ opt-level = 3
 
 [profile.dev]
 opt-level = 1
+
+[features]
+# The window is on by default; library users and CI can opt out with `default-features = false`.
+default = ["gui"]
+gui = ["dep:eframe", "dep:cpal", "dep:rfd"]
+
+[[bin]]
+name = "bbc"
+path = "src/bin/bbc.rs"
+required-features = ["gui"]

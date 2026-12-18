@@ -137,3 +137,46 @@ fn elite_loads_and_shows_the_split_screen() {
     assert!(count_colour(&bbc, 0xFFFF00) > 500);
     assert!(count_colour(&bbc, 0xFFFFFF) > 500);
 }
+
+/// Launch from the station (f0) and fly: the planet and cross-hairs are drawn in the mode 4
+/// viewport while the dashboard stays in mode 5.
+#[test]
+fn elite_launches_and_flies() {
+    let Some(mut bbc) = machine_with_disc(&["elite"]) else {
+        return skip("disks/*elite*.ssd");
+    };
+    type_line(&mut bbc, "*EXEC !BOOT\n");
+    assert!(run_until(&mut bbc, 3000, |b| b
+        .screen_contains("SKIP THE MAIN INSTRUCTIONS")));
+    type_line(&mut bbc, "Y");
+    for _ in 0..40 {
+        if graphics(&bbc) {
+            break;
+        }
+        if bbc.screen_contains("SPACE BAR") {
+            type_line(&mut bbc, " ");
+        }
+        bbc.run_frames(150);
+    }
+    assert!(run_until(&mut bbc, 8000, graphics));
+    bbc.run_frames(1500); // the game finishes starting up
+    let docked = bbc.frame_hash();
+    bbc.key(0x20, true); // f0: launch
+    bbc.run_frames(40);
+    bbc.key(0x20, false);
+    bbc.run_frames(900);
+    let flying = bbc.frame_hash();
+    assert_ne!(
+        docked, flying,
+        "the docked status page was replaced by the front view"
+    );
+    // The front view is black with white lines and stars; the dashboard keeps its yellow.
+    assert!(count_colour(&bbc, 0xFFFF00) > 500, "dashboard visible");
+    let top: usize = bbc.framebuffer()[..bbc.framebuffer().len() / 2]
+        .iter()
+        .filter(|&&p| p == 0xFFFFFF)
+        .count();
+    assert!(top > 300, "space view has white lines and stars: {top}");
+    bbc.run_frames(5);
+    assert_ne!(bbc.frame_hash(), flying, "the view animates");
+}

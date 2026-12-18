@@ -1,0 +1,21 @@
+# Facts to verify against hardware or documentation
+
+Taken from memory of the Advanced User Guide and checked only by the MOS and the three games running.
+
+- Screen size latch bits 4-5: 00 = 20K, 01 = 16K, 10 = 10K, 11 = 8K.
+- Teletext addressing is `0x7C00 | (MA & 0x3FF)` regardless of MA13.
+- CA1 receives the *inverted* vsync (falling edge as vsync starts), and the MOS programs PCR=4.
+- The CRTC cursor is drawn as a full inverted character cell when any of ULA bits 5-7 is set; the real
+  ULA has a width/segment scheme.
+- Interlace (R8 bits 0-1) is approximated: sync-and-video steps RA by 2, but odd/even fields are not
+  alternated (frames are exactly 312 lines, not 312.5).
+- The keyboard CA2 interrupt: auto-scan reports any key in rows 1-7; manual column scan reports any key in
+  rows 1-7 of the column in PA0-3.
+- SN76489 noise taps (bits 0 and 3 for white noise) and the 15-bit shift register.
+- The 1 MHz bus: an access waits for an even 2 MHz tick then lasts two ticks.
+- ADC conversion times (4 ms for 8 bits, 40 ms for 12 bits).
+- Tape: the MOS needs to see *no* carrier before carrier (see `tape.rs`); a quarter second of silence and
+  2 ms of motor spin-up noise are added to every tape.
+- Serial ULA: bit 7 motor, bit 6 RS423 select (the MOS writes `64` at reset).
+- 8271 timing is that of the Atom model in `atom-rs`: fixed seek and sector start delays, 64 us per byte.
+- Teletext glyphs are the 6847 font (lower case shows as upper case).

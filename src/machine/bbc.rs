@@ -380,6 +380,21 @@ impl Bbc {
         self.cpu.reset(&mut self.bus);
     }
 
+    /// The BREAK key: reset the CPU and the chips but keep RAM and the discs (so a program can
+    /// survive it, and SHIFT-BREAK can boot the disc).
+    pub fn break_reset(&mut self) {
+        self.bus.sysvia = Via::new();
+        self.bus.uservia = Via::new();
+        self.bus.fdc.reset();
+        self.bus.acia = Acia::new();
+        self.bus.latch = 0;
+        self.bus.rom_select = 0;
+        self.bus.update_system_via_pins();
+        self.typing.clear();
+        self.state = TypistState::Idle;
+        self.reset();
+    }
+
     /// Run one instruction (or interrupt entry). Returns the CPU cycles it took.
     pub fn step(&mut self) -> u64 {
         self.cpu.step(&mut self.bus)

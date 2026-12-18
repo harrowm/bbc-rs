@@ -2,3 +2,5 @@
 pub use m6502 as cpu;
 pub mod machine;
 pub mod snapshot;
+#[cfg(feature = "gui")]
+pub mod ui;
