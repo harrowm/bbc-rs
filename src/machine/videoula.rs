@@ -21,7 +21,10 @@ pub struct VideoUla {
 
 impl VideoUla {
     pub fn new() -> Self {
-        VideoUla { control: 0, palette: [0; 16] }
+        VideoUla {
+            control: 0,
+            palette: [0; 16],
+        }
     }
 
     pub fn write_control(&mut self, value: u8) {
@@ -108,9 +111,6 @@ mod tests {
 
     #[test]
     fn flashing_colours_invert_when_flash_is_selected() {
-        let mut u = VideoUla::new();
-        u.write_palette(0x08 ^ 0x07); // physical 0 with flash bit
-        u.write_palette(0x0F ^ 0x00 ^ 0x08 & 0 | 0x00);
         let mut u = VideoUla::new();
         u.write_palette(0x0F); // low nibble F: flash bit set, 0xF&7 ^7 = 0 => black flashing
         assert_eq!(u.colour(0), 0);

@@ -1,0 +1,139 @@
+//! M7/M8: the three games boot from disc and run. They are skipped when the disc images are absent
+//! (put them in `disks/`; see `disks/README.md`).
+mod common;
+use common::*;
+
+#[test]
+fn bomber_scramble_loads_and_plays() {
+    let Some(mut bbc) = machine_with_disc(&["bomber"]) else {
+        return skip("disks/*bomber*.ssd");
+    };
+    type_line(&mut bbc, "*EXEC !BOOT\n");
+    assert!(
+        run_until(&mut bbc, 3000, |b| b
+            .screen_contains("PRESS ANY KEY TO LOAD")),
+        "{}",
+        bbc.screen_text()
+    );
+    type_line(&mut bbc, " ");
+    assert!(
+        run_until(&mut bbc, 6000, |b| b.screen_contains("FOR KEYBOARD START")),
+        "{}",
+        bbc.screen_text()
+    );
+    type_line(&mut bbc, "K");
+    assert!(
+        run_until(&mut bbc, 3000, graphics),
+        "the game starts in a graphics mode"
+    );
+    // The landscape is drawn in red; the game keeps animating.
+    assert!(
+        run_until(&mut bbc, 3000, |b| count_colour(b, 0xFF0000) > 5000),
+        "red pixels: {}",
+        count_colour(&bbc, 0xFF0000)
+    );
+    let before = bbc.frame_hash();
+    bbc.run_frames(7);
+    assert_ne!(
+        bbc.frame_hash(),
+        before,
+        "the picture changes as the game runs"
+    );
+}
+
+#[test]
+fn galactic_firebird_loads_and_plays() {
+    let Some(mut bbc) = machine_with_disc(&["firebird"]) else {
+        return skip("disks/*firebird*.ssd");
+    };
+    type_line(&mut bbc, "*EXEC !BOOT\n");
+    assert!(
+        run_until(&mut bbc, 3000, |b| b.screen_contains("PRESS ANY KEY")),
+        "{}",
+        bbc.screen_text()
+    );
+    // Page through the instructions until the control-choice page shows, then choose the keyboard.
+    for _ in 0..20 {
+        if bbc.screen_contains("FOR KEYBOARD CONTROL") {
+            break;
+        }
+        if bbc.screen_contains("PRESS ANY KEY") {
+            type_line(&mut bbc, " ");
+        }
+        bbc.run_frames(100);
+    }
+    assert!(
+        run_until(&mut bbc, 3000, |b| b
+            .screen_contains("FOR KEYBOARD CONTROL")),
+        "{}",
+        bbc.screen_text()
+    );
+    type_line(&mut bbc, "K");
+    assert!(
+        run_until(&mut bbc, 6000, graphics),
+        "the game starts in a graphics mode:\n{}",
+        bbc.screen_text()
+    );
+    bbc.run_frames(300);
+    let before = bbc.frame_hash();
+    bbc.run_frames(5);
+    assert_ne!(
+        bbc.frame_hash(),
+        before,
+        "the picture changes as the game runs"
+    );
+}
+
+/// Elite changes the video ULA mid-frame (mode 4 above, mode 5 for the dashboard). Record the
+/// control-register writes of a few frames and check both settings appear.
+#[test]
+fn elite_loads_and_shows_the_split_screen() {
+    let Some(mut bbc) = machine_with_disc(&["elite"]) else {
+        return skip("disks/*elite*.ssd");
+    };
+    type_line(&mut bbc, "*EXEC !BOOT\n");
+    assert!(
+        run_until(&mut bbc, 3000, |b| b
+            .screen_contains("SKIP THE MAIN INSTRUCTIONS")),
+        "{}",
+        bbc.screen_text()
+    );
+    type_line(&mut bbc, "Y");
+    for _ in 0..40 {
+        if graphics(&bbc) {
+            break;
+        }
+        if bbc.screen_contains("SPACE BAR") {
+            type_line(&mut bbc, " ");
+        }
+        bbc.run_frames(150);
+    }
+    assert!(
+        run_until(&mut bbc, 8000, graphics),
+        "Elite reaches its graphics screen:\n{}",
+        bbc.screen_text()
+    );
+    bbc.run_frames(300);
+    bbc.bus.io_trace = Some(Vec::new());
+    bbc.run_frames(10);
+    let writes: Vec<u8> = bbc
+        .bus
+        .io_trace
+        .take()
+        .unwrap()
+        .into_iter()
+        .filter(|&(_, addr, _, write)| write && addr & 0xFFF1 == 0xFE20)
+        .map(|(_, _, v, _)| v)
+        .collect();
+    assert!(
+        writes.contains(&0x88) || writes.iter().any(|v| v & 0x0C == 0x08),
+        "mode 4 control seen: {writes:02X?}"
+    );
+    assert!(
+        writes.iter().any(|v| v & 0x0C == 0x04 && v & 0x10 == 0),
+        "mode 5 control seen: {writes:02X?}"
+    );
+    // Yellow dashboard pixels and the white frame are drawn.
+    assert!(count_colour(&bbc, 0xFFFF00) > 500);
+    assert!(count_colour(&bbc, 0xFFFFFF) > 500);
+}

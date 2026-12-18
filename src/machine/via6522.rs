@@ -657,7 +657,11 @@ mod tests {
     fn ca1_negative_edge_sets_flag_and_reading_port_a_clears_it() {
         let mut via = Via::new();
         via.set_ca1(true);
-        assert_eq!(via.snapshot().flags & irq::CA1, 0, "rising edge ignored by default");
+        assert_eq!(
+            via.snapshot().flags & irq::CA1,
+            0,
+            "rising edge ignored by default"
+        );
         via.set_ca1(false);
         assert_ne!(via.snapshot().flags & irq::CA1, 0);
         via.read(ORA);
@@ -691,12 +695,20 @@ mod tests {
         via.set_ca2(false); // negative edge
         assert_ne!(via.snapshot().flags & irq::CA2, 0);
         via.read(ORA);
-        assert_eq!(via.snapshot().flags & irq::CA2, 0, "ORA access clears CA2 flag");
+        assert_eq!(
+            via.snapshot().flags & irq::CA2,
+            0,
+            "ORA access clears CA2 flag"
+        );
         via.write(PCR, 0x02); // independent negative edge
         via.set_ca2(true);
         via.set_ca2(false);
         via.read(ORA);
-        assert_ne!(via.snapshot().flags & irq::CA2, 0, "independent: ORA access leaves it");
+        assert_ne!(
+            via.snapshot().flags & irq::CA2,
+            0,
+            "independent: ORA access leaves it"
+        );
     }
 
     #[test]
@@ -843,7 +855,10 @@ mod tests {
     fn power_on_state() {
         let mut via = Via::default();
         let s = via.snapshot();
-        assert_eq!((s.direction_a, s.direction_b, s.flags, s.enables), (0, 0, 0, 0));
+        assert_eq!(
+            (s.direction_a, s.direction_b, s.flags, s.enables),
+            (0, 0, 0, 0)
+        );
         assert!(!via.irq());
         assert_eq!(via.read(IER), 0x80);
         assert_eq!(via.port_b_output(), 0);

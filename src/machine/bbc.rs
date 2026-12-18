@@ -147,7 +147,8 @@ impl BbcBus {
         if self.latch & 0x08 != 0 {
             self.keyboard.any_key()
         } else {
-            self.keyboard.any_in_column(self.sysvia.port_a_output() & 0x0F)
+            self.keyboard
+                .any_in_column(self.sysvia.port_a_output() & 0x0F)
         }
     }
 
@@ -158,7 +159,8 @@ impl BbcBus {
         let out_a = self.sysvia.port_a_output();
         let code = out_a & 0x7F;
         let pressed = self.keyboard.pressed(code) && self.latch & 0x08 == 0;
-        self.sysvia.input_a = (code & !self.sysvia.port_a_direction()) | if pressed { 0x80 } else { 0 };
+        self.sysvia.input_a =
+            (code & !self.sysvia.port_a_direction()) | if pressed { 0x80 } else { 0 };
         // Joystick fires are active low on PB4/PB5; PB6/PB7 (speech) read high.
         let mut b = 0xCF;
         if self.fire & 1 == 0 {
@@ -281,7 +283,11 @@ impl Bus for BbcBus {
         if Self::is_1mhz(addr) {
             self.sync_1mhz();
             self.tick();
-            let v = if addr >= 0xFE00 { self.sheila_read(addr) } else { 0xFF };
+            let v = if addr >= 0xFE00 {
+                self.sheila_read(addr)
+            } else {
+                0xFF
+            };
             if let Some(t) = self.io_trace.as_mut() {
                 t.push((self.cycles, addr, v, false));
             }
@@ -414,7 +420,11 @@ impl Bbc {
     pub fn type_text(&mut self, text: &str) {
         for c in text.chars() {
             if let Some((code, shift)) = keyboard::ascii_to_key(c) {
-                self.typing.push_back(Stroke { code, shift, letter_upper: c.is_ascii_alphabetic().then(|| c.is_ascii_uppercase()) });
+                self.typing.push_back(Stroke {
+                    code,
+                    shift,
+                    letter_upper: c.is_ascii_alphabetic().then(|| c.is_ascii_uppercase()),
+                });
             }
         }
     }
@@ -462,13 +472,22 @@ impl Bbc {
                 }
             }
             TypistState::Up(n) => {
-                self.state = if n <= 1 { TypistState::Idle } else { TypistState::Up(n - 1) };
+                self.state = if n <= 1 {
+                    TypistState::Idle
+                } else {
+                    TypistState::Up(n - 1)
+                };
             }
         }
     }
 
     /// Put a disc image in drive 0 or 1. `double_sided` is true for `.dsd` images.
-    pub fn insert_disc(&mut self, drive: usize, bytes: Vec<u8>, double_sided: bool) -> Result<(), String> {
+    pub fn insert_disc(
+        &mut self,
+        drive: usize,
+        bytes: Vec<u8>,
+        double_sided: bool,
+    ) -> Result<(), String> {
         let image = DiskImage::from_bytes(bytes, if double_sided { 2 } else { 1 })?;
         self.bus.fdc.drives[drive & 1] = Some(image);
         Ok(())
@@ -517,7 +536,11 @@ impl Bbc {
             let mut line = String::new();
             for col in 0..40 {
                 let code = self.bus.ram[0x7C00 | ((start + row * 40 + col) & 0x3FF)] & 0x7F;
-                line.push(if (0x20..0x7F).contains(&code) { code as char } else { ' ' });
+                line.push(if (0x20..0x7F).contains(&code) {
+                    code as char
+                } else {
+                    ' '
+                });
             }
             text.push_str(line.trim_end());
             text.push('\n');
@@ -525,8 +548,15 @@ impl Bbc {
         text
     }
 
-    /// Does the screen text contain `needle`?
+    /// Does the screen text contain `needle`? Case and runs of white space (including line breaks
+    /// and teletext control codes) are ignored.
     pub fn screen_contains(&self, needle: &str) -> bool {
-        self.screen_text().contains(needle)
+        fn normal(s: &str) -> String {
+            s.to_lowercase()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+        normal(&self.screen_text()).contains(&normal(needle))
     }
 }

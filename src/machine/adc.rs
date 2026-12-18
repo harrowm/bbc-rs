@@ -24,7 +24,14 @@ pub struct Adc {
 
 impl Adc {
     pub fn new() -> Self {
-        Adc { inputs: [0x8000; 4], channel: 0, busy: false, remaining: 0, result: 0, eoc_level: false }
+        Adc {
+            inputs: [0x8000; 4],
+            channel: 0,
+            busy: false,
+            remaining: 0,
+            result: 0,
+            eoc_level: false,
+        }
     }
 
     pub fn write(&mut self, addr: u16, value: u8) {
@@ -32,7 +39,11 @@ impl Adc {
             self.channel = value & 3;
             self.busy = true;
             self.eoc_level = true;
-            self.remaining = if value & 8 != 0 { TICKS_12BIT } else { TICKS_8BIT };
+            self.remaining = if value & 8 != 0 {
+                TICKS_12BIT
+            } else {
+                TICKS_8BIT
+            };
         }
     }
 

@@ -13,7 +13,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::crtc6845::Crtc;
-use super::saa5050::{Teletext, CELL_WIDTH, GLYPH_LINES};
+use super::saa5050::{CELL_WIDTH, GLYPH_LINES, Teletext};
 use super::videoula::VideoUla;
 
 pub const CANVAS_W: usize = 1024;
@@ -99,7 +99,8 @@ impl Video {
             if teletext {
                 let addr = 0x7C00 | (self.crtc.ma() as usize & 0x3FF);
                 let code = ram[addr & 0x7FFF];
-                let line = (ra * GLYPH_LINES / (self.crtc.regs[9] as usize + 1)).min(GLYPH_LINES - 1);
+                let line =
+                    (ra * GLYPH_LINES / (self.crtc.regs[9] as usize + 1)).min(GLYPH_LINES - 1);
                 let cell = self.tele.render(code, line);
                 for (d, p) in pixels.iter_mut().enumerate().take(16) {
                     *p = cell[d * CELL_WIDTH / 16];
@@ -144,7 +145,10 @@ impl Video {
         let mut sr = byte;
         let mut o = 0;
         for _ in 0..ppb {
-            let index = ((sr >> 7) & 1) << 3 | ((sr >> 5) & 1) << 2 | ((sr >> 3) & 1) << 1 | ((sr >> 1) & 1);
+            let index = ((sr >> 7) & 1) << 3
+                | ((sr >> 5) & 1) << 2
+                | ((sr >> 3) & 1) << 1
+                | ((sr >> 1) & 1);
             sr = (sr << 1) | 1;
             let c = self.ula.colour(index as usize);
             for _ in 0..per_pixel {
@@ -181,7 +185,10 @@ pub struct VideoRegisters {
 
 impl Video {
     pub fn registers(&self) -> VideoRegisters {
-        VideoRegisters { crtc: self.crtc.clone(), ula: self.ula.clone() }
+        VideoRegisters {
+            crtc: self.crtc.clone(),
+            ula: self.ula.clone(),
+        }
     }
     pub fn restore(&mut self, r: VideoRegisters) {
         self.crtc = r.crtc;
@@ -195,8 +202,17 @@ mod tests {
 
     fn program_mode4(v: &mut Video) {
         for (r, val) in [
-            (0u8, 63u8), (1, 40), (2, 49), (3, 0x24), (4, 38), (5, 0), (6, 32), (7, 34), (9, 7),
-            (12, 0x0B), (13, 0x00),
+            (0u8, 63u8),
+            (1, 40),
+            (2, 49),
+            (3, 0x24),
+            (4, 38),
+            (5, 0),
+            (6, 32),
+            (7, 34),
+            (9, 7),
+            (12, 0x0B),
+            (13, 0x00),
         ] {
             v.crtc.write_select(r);
             v.crtc.write_register(val);
@@ -234,7 +250,10 @@ mod tests {
             ticks += 1;
         }
         // 3 frames of 312 lines * 64 chars, within a frame of slack for the first partial one.
-        assert!(ticks > 64 * 312 * 2 && ticks <= 64 * 312 * 3 + 64 * 312, "ticks = {ticks}");
+        assert!(
+            ticks > 64 * 312 * 2 && ticks <= 64 * 312 * 3 + 64 * 312,
+            "ticks = {ticks}"
+        );
     }
 
     #[test]
@@ -249,7 +268,10 @@ mod tests {
         let white = f.iter().filter(|&&p| p == 0xFFFFFF).count();
         assert!(white > 0, "some pixels were lit");
         // Every lit pixel run is 2 dots wide (8 pixels in 16 dots).
-        let y = f.chunks(CANVAS_W).position(|row| row.iter().any(|&p| p == 0xFFFFFF)).unwrap();
+        let y = f
+            .chunks(CANVAS_W)
+            .position(|row| row.contains(&0xFFFFFF))
+            .unwrap();
         let row = &f[y * CANVAS_W..(y + 1) * CANVAS_W];
         let x = row.iter().position(|&p| p == 0xFFFFFF).unwrap();
         assert_eq!(row[x], 0xFFFFFF);
@@ -275,7 +297,10 @@ mod tests {
         for k in 1..8u8 {
             v.ula.write_palette((8 + k) << 4 | (1 ^ 7));
         }
-        let before = v.canvas()[(50) * CANVAS_W..(51) * CANVAS_W].iter().filter(|&&p| p == 0xFFFFFF).count();
+        let before = v.canvas()[(50) * CANVAS_W..(51) * CANVAS_W]
+            .iter()
+            .filter(|&&p| p == 0xFFFFFF)
+            .count();
         while v.frames < 3 {
             v.tick(&ram);
         }
@@ -288,8 +313,17 @@ mod tests {
     fn teletext_mode_renders_characters_from_7c00() {
         let mut v = Video::new();
         for (r, val) in [
-            (0u8, 63u8), (1, 40), (2, 51), (3, 0x24), (4, 30), (5, 2), (6, 25), (7, 28), (9, 18),
-            (12, 0x28), (13, 0),
+            (0u8, 63u8),
+            (1, 40),
+            (2, 51),
+            (3, 0x24),
+            (4, 30),
+            (5, 2),
+            (6, 25),
+            (7, 28),
+            (9, 18),
+            (12, 0x28),
+            (13, 0),
         ] {
             v.crtc.write_select(r);
             v.crtc.write_register(val);
@@ -298,7 +332,10 @@ mod tests {
         let mut ram = vec![0x20u8; 0x8000];
         ram[0x7C00] = b'A';
         run_frames(&mut v, &ram, 2);
-        assert!(v.frame().iter().any(|&p| p == 0xFFFFFF), "the letter A is drawn in white");
+        assert!(
+            v.frame().contains(&0xFFFFFF),
+            "the letter A is drawn in white"
+        );
     }
 
     #[test]
@@ -314,7 +351,7 @@ mod tests {
         ram[0x7F00] = 0xFF;
         ram[0x5700 + 0x100] = 0; // wrapped region has no data in the first row
         run_frames(&mut v, &ram, 2);
-        assert!(v.frame().iter().any(|&p| p == 0xFFFFFF));
+        assert!(v.frame().contains(&0xFFFFFF));
     }
 
     #[test]

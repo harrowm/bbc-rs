@@ -29,8 +29,17 @@ struct State {
 
 impl State {
     fn new() -> Self {
-        State { fg: 7, bg: 0, graphics: false, separated: false, flash: false, conceal: false,
-                double: false, hold: false, held: 0x20 }
+        State {
+            fg: 7,
+            bg: 0,
+            graphics: false,
+            separated: false,
+            flash: false,
+            conceal: false,
+            double: false,
+            hold: false,
+            held: 0x20,
+        }
     }
 }
 
@@ -47,7 +56,12 @@ pub struct Teletext {
 
 impl Teletext {
     pub fn new() -> Self {
-        Teletext { state: State::new(), prev_row_double: false, row_has_double: false, flash_phase: true }
+        Teletext {
+            state: State::new(),
+            prev_row_double: false,
+            row_has_double: false,
+            flash_phase: true,
+        }
     }
 
     /// Start of a scanline: attributes reset to white alpha on black.
@@ -120,7 +134,8 @@ impl Teletext {
 
         let fg = super::videoula::rgb(st.fg);
         let hidden = st.conceal || (st.flash && !self.flash_phase);
-        if st.graphics && (c & 0x20 != 0 || c >= 0x60) && c != 0x20 | 0x00 && !(0x40..0x60).contains(&c) {
+        // In graphics mode codes 0x20-0x3F and 0x60-0x7F are mosaics; 0x40-0x5F stay letters.
+        if st.graphics && !(0x40..0x60).contains(&c) {
             st.held = c;
             return mosaic(c, line, st.separated, st.fg, bg, hidden);
         }
@@ -138,24 +153,21 @@ impl Teletext {
             let half = if self.prev_row_double { 5 } else { 0 };
             gline = half + line / 2;
         }
-        let font_index = if c >= 0x60 { (c - 0x20 - 0x20) as usize } else { (c - 0x20) as usize };
-        let glyph_char = (font_index + 32) & 63;
-        let _ = glyph_char;
         let ch = match c {
-            0x20..=0x3F => (c - 0x20 + 32) as usize,      // space .. ?
-            0x40..=0x5F => (c - 0x40) as usize,           // @ A-Z [ \ ] ^ _
-            0x60..=0x7F => ((c - 0x60 + 0x00) as usize) & 31, // lower case shown as upper
+            0x20..=0x3F => (c - 0x20 + 32) as usize,   // space .. ?
+            0x40..=0x5F => (c - 0x40) as usize,        // @ A-Z [ \ ] ^ _
+            0x60..=0x7F => ((c - 0x60) as usize) & 31, // lower case shown as upper
             _ => 32,
         };
         let row = (gline + 2).min(GLYPH_HEIGHT - 1);
         let bits = FONT[ch * GLYPH_HEIGHT + row];
         if gline < 9 {
-            for px in 0..CELL_WIDTH {
+            for (px, pixel) in out.iter_mut().enumerate() {
                 let col = px / 2; // 6 source pixels
-                if col >= 1 && col <= 6 {
-                    let bit = 7 - col; // font columns 1..=6 of 8
+                if (1..=5).contains(&col) {
+                    let bit = 6 - col; // the 6847 font uses bits 5..=1 for its five columns
                     if bits >> bit & 1 != 0 {
-                        out[px] = fg;
+                        *pixel = fg;
                     }
                 }
             }
@@ -172,7 +184,14 @@ impl Default for Teletext {
 
 /// A 2x3 mosaic cell. Code bits: 0 top-left, 1 top-right, 2 mid-left, 3 mid-right, 4 bottom-left,
 /// 6 bottom-right.
-fn mosaic(code: u8, line: usize, separated: bool, fg: u8, bg: u32, hidden: bool) -> [u32; CELL_WIDTH] {
+fn mosaic(
+    code: u8,
+    line: usize,
+    separated: bool,
+    fg: u8,
+    bg: u32,
+    hidden: bool,
+) -> [u32; CELL_WIDTH] {
     let mut out = [bg; CELL_WIDTH];
     if hidden {
         return out;
@@ -199,9 +218,8 @@ fn mosaic(code: u8, line: usize, separated: bool, fg: u8, bg: u32, hidden: bool)
         let is_left = px < 6;
         let on = if is_left { left } else { right };
         // separated: one pixel column (2 output px) blank at the right of each half.
-        let gap = separated && (px % 6) >= 5 - 0 && false;
         let narrow = separated && (px % 6 >= 4);
-        if on && !gap && !narrow {
+        if on && !narrow {
             *slot = colour;
         }
     }
@@ -215,7 +233,7 @@ mod tests {
     const WHITE: u32 = 0xFFFFFF;
 
     fn any(row: &[u32; CELL_WIDTH], colour: u32) -> bool {
-        row.iter().any(|&p| p == colour)
+        row.contains(&colour)
     }
 
     #[test]
@@ -229,7 +247,9 @@ mod tests {
     #[test]
     fn a_letter_draws_white_pixels_by_default() {
         let mut t = Teletext::new();
-        let lit: usize = (0..GLYPH_LINES).map(|l| t.render(b'A', l).iter().filter(|&&p| p == WHITE).count()).sum();
+        let lit: usize = (0..GLYPH_LINES)
+            .map(|l| t.render(b'A', l).iter().filter(|&&p| p == WHITE).count())
+            .sum();
         assert!(lit > 10);
     }
 
@@ -240,7 +260,10 @@ mod tests {
         let _ = t.render(0x81, 4); // alpha red: its own cell stays blank
         assert!(any(&t.render(b'H', 4), 0xFF0000));
         t.start_line();
-        assert!(any(&t.render(b'H', 4), WHITE), "attributes reset at the start of each line");
+        assert!(
+            any(&t.render(b'H', 4), WHITE),
+            "attributes reset at the start of each line"
+        );
     }
 
     #[test]
@@ -260,9 +283,12 @@ mod tests {
         let _ = t.render(0x97, 0);
         let _ = t.render(0x9A, 0);
         let row = t.render(0x3F, 0);
-        assert!(row.iter().any(|&p| p == 0));
-        assert!(row.iter().any(|&p| p == WHITE));
-        assert!(t.render(0x3F, 2).iter().all(|&p| p == 0), "last line of a band is blank");
+        assert!(row.contains(&0));
+        assert!(row.contains(&WHITE));
+        assert!(
+            t.render(0x3F, 2).iter().all(|&p| p == 0),
+            "last line of a band is blank"
+        );
     }
 
     #[test]

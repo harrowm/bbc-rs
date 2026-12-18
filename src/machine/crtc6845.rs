@@ -94,7 +94,7 @@ impl Crtc {
 
     pub fn read_register(&self) -> u8 {
         match self.selected {
-            14 | 15 | 16 | 17 => self.regs[self.selected as usize],
+            14..=17 => self.regs[self.selected as usize],
             _ => 0,
         }
     }
@@ -272,8 +272,19 @@ mod tests {
     fn mode4() -> Crtc {
         let mut c = Crtc::new();
         for (r, v) in [
-            (0u8, 63u8), (1, 40), (2, 49), (3, 0x24), (4, 38), (5, 0), (6, 32), (7, 34), (9, 7),
-            (10, 0x67), (11, 8), (12, 0x0C), (13, 0),
+            (0u8, 63u8),
+            (1, 40),
+            (2, 49),
+            (3, 0x24),
+            (4, 38),
+            (5, 0),
+            (6, 32),
+            (7, 34),
+            (9, 7),
+            (10, 0x67),
+            (11, 8),
+            (12, 0x0C),
+            (13, 0),
         ] {
             c.write_select(r);
             c.write_register(v);
@@ -404,10 +415,12 @@ mod tests {
                 // After a frame start the address restarts at R12/R13.
                 assert_eq!(c.ma(), 0x0C00 & 0x3FFF);
             }
-            if seen_frame && c.hcount == 0 && c.raster == 0 && c.vcount == 1 && second_row.is_none() {
+            if seen_frame && c.hcount == 0 && c.raster == 0 && c.vcount == 1 && second_row.is_none()
+            {
                 second_row = Some(c.ma());
             }
-            if seen_frame && c.hcount == 0 && c.raster == 0 && c.vcount == 0 && first_row.is_none() {
+            if seen_frame && c.hcount == 0 && c.raster == 0 && c.vcount == 0 && first_row.is_none()
+            {
                 first_row = Some(c.ma());
             }
         }
@@ -468,7 +481,18 @@ mod tests {
     fn interlace_sync_and_video_steps_the_raster_by_two() {
         // MODE 7: R9 = 18 gives ten lines per row, 31 rows + 2 adjust lines = 312.
         let mut c = Crtc::new();
-        for (r, v) in [(0u8, 63u8), (1, 40), (2, 51), (3, 0x24), (4, 30), (5, 2), (6, 25), (7, 28), (8, 0x93), (9, 18)] {
+        for (r, v) in [
+            (0u8, 63u8),
+            (1, 40),
+            (2, 51),
+            (3, 0x24),
+            (4, 30),
+            (5, 2),
+            (6, 25),
+            (7, 28),
+            (8, 0x93),
+            (9, 18),
+        ] {
             c.write_select(r);
             c.write_register(v);
         }

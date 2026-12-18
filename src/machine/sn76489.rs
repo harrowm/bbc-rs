@@ -35,7 +35,11 @@ const MAX_BUFFERED: usize = 1 << 16;
 
 /// Linear amplitude for each 2 dB attenuation step (0 = loudest, 15 = silent).
 fn amplitude(volume: u8) -> f32 {
-    if volume >= 15 { 0.0 } else { 10f32.powf(-(volume as f32) * 2.0 / 20.0) }
+    if volume >= 15 {
+        0.0
+    } else {
+        10f32.powf(-(volume as f32) * 2.0 / 20.0)
+    }
 }
 
 impl Sn76489 {
@@ -152,7 +156,11 @@ impl Sn76489 {
 
     fn clock_noise(&mut self) {
         let white = self.noise_control & 4 != 0;
-        let feedback = if white { (self.lfsr ^ (self.lfsr >> 3)) & 1 } else { self.lfsr & 1 };
+        let feedback = if white {
+            (self.lfsr ^ (self.lfsr >> 3)) & 1
+        } else {
+            self.lfsr & 1
+        };
         self.lfsr = (self.lfsr >> 1) | (feedback << 14);
     }
 

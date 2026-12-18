@@ -62,3 +62,39 @@ pub fn machine() -> Option<Bbc> {
     bbc.reset();
     Some(bbc)
 }
+
+/// Run frames until `cond` holds, at most `limit` frames. Returns whether it did.
+pub fn run_until(bbc: &mut Bbc, limit: u32, mut cond: impl FnMut(&Bbc) -> bool) -> bool {
+    for _ in 0..limit {
+        if cond(bbc) {
+            return true;
+        }
+        bbc.run_frame();
+    }
+    cond(bbc)
+}
+
+/// A machine with MOS, BASIC, DFS and the disc in drive 0, or None if anything is missing.
+pub fn machine_with_disc(words: &[&str]) -> Option<Bbc> {
+    let mut bbc = machine()?;
+    let image = disc(words)?;
+    bbc.insert_disc(0, image, false).ok()?;
+    bbc.run_frames(150);
+    Some(bbc)
+}
+
+/// Type a line and wait until it has been delivered.
+pub fn type_line(bbc: &mut Bbc, text: &str) {
+    bbc.type_text(text);
+    bbc.run_until_typed(2000);
+}
+
+/// Is the picture a graphics mode (not teletext)?
+pub fn graphics(bbc: &Bbc) -> bool {
+    !bbc.bus.video.ula.teletext()
+}
+
+/// Number of pixels of `colour` in the last frame.
+pub fn count_colour(bbc: &Bbc, colour: u32) -> usize {
+    bbc.framebuffer().iter().filter(|&&p| p == colour).count()
+}
