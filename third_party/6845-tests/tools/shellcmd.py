@@ -49,7 +49,8 @@ def rmtree_cmd(options):
 ##########################################################################
 
 def rmfile_cmd(options):
-    os.unlink(options.path)
+    # bbc-rs: a missing file is not an error (a fresh checkout has nothing to clean)
+    if os.path.exists(options.path): os.unlink(options.path)
 
 ##########################################################################
 ##########################################################################

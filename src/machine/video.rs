@@ -167,8 +167,9 @@ impl Video {
         self.canvas.iter_mut().for_each(|p| *p = 0);
         self.y = 0;
         self.frames += 1;
-        // Teletext flash: about 1 s on / 0.33 s off, 50 frames per second.
-        self.tele.flash_phase = (self.frames % 75) < 50;
+        // Teletext flash: 64 fields per cycle with the last 16 blanked (measured on a Master 128 by jsbeeb's
+        // teletext-tests T6; beebjit's 48-field cycle does not match).
+        self.tele.flash_phase = (self.frames % 64) < 48;
     }
 }
 

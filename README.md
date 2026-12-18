@@ -83,7 +83,7 @@ Against other people's tests (all in `tests/timing.rs` and `tests/teletext.rs`):
 | scarybeasts VIA tests (22, labelled real BBC), parsed out of jsbeeb's `via.js` | all pass |
 | Talbot-Watkins `TestTimings` against jsbeeb's expected output | 26 of 26 rows (agreement with jsbeeb, not proof about hardware) |
 | `RmwX`, `bcdtest` | match jsbeeb |
-| jsbeeb teletext hardware disc, T1-T4, against real Master 128 captures | all data rows match |
+| jsbeeb teletext hardware disc, T1-T7 (rows 2-23, every column) against real Master 128 captures, plus the 64-field flash cycle | all match; T8 (MODE 4) not asserted |
 | jsbeeb CRTC interlace-restarts disc | 13 of 16 rows; the three "gap 1" rows differ from jsbeeb and beebjit (no hardware result exists) |
 | `Irq-Timing` | within 15% of jsbeeb's README figure, but about 12% slow; cause unknown |
 | Tom Seddon's 6845-tests (`third_party/6845-tests`, built with `make ssds`), on both chips | `r1=255`, `r1=0`, `r6=0` match his photographs of the HD6845 and VL6845; the other 16 discs run and draw but have no pass/fail rule to check (see below) |
