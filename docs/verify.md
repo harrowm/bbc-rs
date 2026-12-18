@@ -28,3 +28,9 @@ Taken from memory of the Advanced User Guide and checked only by the MOS and the
 - 8271 timing is that of the Atom model in `atom-rs`: fixed seek and sector start delays, 64 us per byte.
 - Teletext glyphs are Bedstead's SAA5050 bitmaps (CC0) with the chip's diagonal smoothing; the two interlaced
   fields are shown as a 50% blend on one canvas line rather than as real interlace.
+- Elite's split ragged at launch: pressing f0 loads the flight code from disc (about 18 KB, frames 30-90 of the
+  launch). Each byte raises an NMI every 128 ticks (64 us) and DFS 0.90's NMI handler at `&0D00` runs 20
+  instructions (about 72 ticks, over half the CPU), so the vsync and timer interrupts are delayed by up to ~125
+  ticks each and the mode change lands anywhere from line 231.8 to 234 instead of a steady 231.8. Checked: one
+  NMI and one FE84 read per byte, 128 ticks apart. We believe a real BBC does the same with this DFS, but have
+  not compared with hardware. A faster NMI handler (DFS 1.20?) would reduce it.
