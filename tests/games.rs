@@ -219,4 +219,14 @@ fn elite_split_does_not_corrupt_the_last_text_row() {
         (216..232).any(|y| count(y, 0xFFFFFF) > 20),
         "the text row above the dashboard is still white text"
     );
+    // The viewport's white border runs unbroken down both sides to the white line at 232, where the
+    // dashboard starts (a mode change inside the visible part of line 231 clips the right border).
+    for y in 216..232 {
+        assert_eq!(
+            frame[y * w + 812],
+            0xFFFFFF,
+            "right border missing on line {y}"
+        );
+    }
+    assert_eq!(count(232, 0xFFFFFF), 512, "separator line is solid");
 }

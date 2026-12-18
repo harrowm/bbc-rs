@@ -9,6 +9,10 @@ Taken from memory of the Advanced User Guide and checked only by the MOS and the
   mode 4/5 split 2 lines early (text row corrupted). With the end edge the split is right to within about
   a line: the top border line of the dashboard is drawn white instead of yellow because Elite's palette
   loop (12 writes, about 1.3 lines) finishes a little late. Cause unknown; the T1 value is Elite's 14622.
+- `VSYNC_IRQ_DELAY` (26 ticks, `bbc.rs`) is a **calibration**, not a hardware figure: CA1 is raised that
+  long after vsync ends so Elite's mode change lands in the blanking after viewport line 231 (needs
+  231.5-232.0 lines after vsync start; it was at 231.37). About 1 frame in 500 still glitches by a line.
+  The real cause (probably a latency we model slightly short) is unknown.
 - The CRTC cursor is drawn as a full inverted character cell when any of ULA bits 5-7 is set; the real
   ULA has a width/segment scheme.
 - Interlace (R8 bits 0-1) is approximated: sync-and-video steps RA by 2, but odd/even fields are not

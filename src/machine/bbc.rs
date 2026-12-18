@@ -43,6 +43,15 @@ pub const ROM_SIZE: usize = 0x4000;
 /// 2 MHz ticks in one 50 Hz PAL frame (312 lines of 64 microseconds).
 pub const TICKS_PER_FRAME: u64 = 312 * 64 * 2;
 
+/// Ticks (2 MHz) between the 6845's vsync ending and the system VIA seeing it.
+///
+/// **Calibrated, not measured from hardware.** Elite changes mode from a timer started by the vsync
+/// interrupt, and only looks right if the mode change lands in the horizontal blanking between the
+/// last line of its viewport and the first line of the dashboard. With no delay it lands in the
+/// visible part of the last viewport line and clips its right-hand border; 26 ticks (13 us) puts it
+/// in the blanking, with the palette loop that follows finishing before the dashboard. See `docs/verify.md`.
+pub const VSYNC_IRQ_DELAY: u8 = 26;
+
 /// Everything on the CPU's bus.
 pub struct BbcBus {
     pub ram: Vec<u8>,
@@ -58,6 +67,10 @@ pub struct BbcBus {
     pub fdc: Fdc8271,
     nmi_edge: bool,
     fdc_nmi_was: bool,
+    /// What the system VIA's CA1 is heading for, and how many ticks until it gets there (see
+    /// [`VSYNC_IRQ_DELAY`]).
+    ca1_target: bool,
+    ca1_delay: u8,
     /// The addressable latch (IC32), bit n = output n.
     pub latch: u8,
     /// Joystick fire buttons: bit 0 = button 0 (PB4), bit 1 = button 1 (PB5). 1 = pressed.
@@ -88,6 +101,8 @@ impl BbcBus {
             fdc: Fdc8271::new(),
             nmi_edge: false,
             fdc_nmi_was: false,
+            ca1_target: false,
+            ca1_delay: 0,
             latch: 0,
             fire: 0,
             cycles: 0,
@@ -115,6 +130,20 @@ impl BbcBus {
     // ---- Time -------------------------------------------------------------------------------
 
     /// Advance every chip by one 2 MHz tick.
+    /// CA1 follows the 6845's vsync, [`VSYNC_IRQ_DELAY`] ticks late.
+    fn update_ca1(&mut self) {
+        if self.video.vsync_active != self.ca1_target {
+            self.ca1_target = self.video.vsync_active;
+            self.ca1_delay = VSYNC_IRQ_DELAY;
+        }
+        if self.ca1_delay > 0 {
+            self.ca1_delay -= 1;
+            if self.ca1_delay == 0 {
+                self.sysvia.set_ca1(self.ca1_target);
+            }
+        }
+    }
+
     pub fn tick(&mut self) {
         self.cycles += 1;
         if self.cycles & 1 == 0 {
@@ -132,7 +161,7 @@ impl BbcBus {
         self.tick_tape();
         if self.video.ula.crtc_fast_clock() || self.cycles & 1 == 0 {
             self.video.tick(&self.ram);
-            self.sysvia.set_ca1(self.video.vsync_active);
+            self.update_ca1();
         }
         self.sysvia.set_cb1(self.adc.eoc_level);
         self.sysvia.set_ca2(self.keyboard_interrupt());
