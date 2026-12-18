@@ -108,3 +108,181 @@ fn irq_timing_is_within_15_percent_of_a_real_bbc() {
         "loop took {last} (real BBC: about 1068)"
     );
 }
+
+/// RmwX: the dummy-write and re-write behaviour of read-modify-write instructions, observed through
+/// VIA timer reads. The bytes are what jsbeeb expects for a Model B at &100.
+#[test]
+fn rmwx_matches_jsbeeb() {
+    let Some(mut bbc) = boot("RmwX.ssd") else {
+        return skip("testdata/ext/RmwX.ssd (scripts/fetch_testdata.sh)");
+    };
+    type_line(&mut bbc, "*TIMINGS\n");
+    bbc.run_frames(600);
+    let words: Vec<String> = (0..4u16)
+        .map(|w| {
+            (0..4u16)
+                .rev()
+                .map(|b| format!("{:02x}", bbc.peek(0x100 + w * 4 + b)))
+                .collect()
+        })
+        .collect();
+    assert_eq!(words.join(" "), "f2fe0a16 eaeadae6 f2fe0a16 c1cdd9e5");
+}
+
+/// The decimal-mode ADC/SBC test: it prints PASSED or fails.
+#[test]
+fn bcdtest_passes() {
+    let Some(mut bbc) = boot("bcdtest.ssd") else {
+        return skip("testdata/ext/bcdtest.ssd (scripts/fetch_testdata.sh)");
+    };
+    type_line(&mut bbc, "*BCDTEST\n");
+    assert!(
+        run_until(&mut bbc, 3000, |b| b.screen_contains("PASSED")),
+        "{}",
+        bbc.screen_text()
+    );
+}
+
+/// dp111's 6502 timing tests, as run by jsbeeb: the program writes its failure count to `&FCD0`.
+fn dp111(disc: &str) {
+    let Some(mut bbc) = boot(disc) else {
+        return skip(&format!("testdata/ext/{disc} (scripts/fetch_testdata.sh)"));
+    };
+    bbc.bus.io_trace = Some(Vec::new());
+    type_line(&mut bbc, "*RUN 6502TIM\n");
+    let mut failures = None;
+    for _ in 0..80 {
+        bbc.run_frames(100);
+        for (_, addr, value, write) in bbc.bus.io_trace.as_mut().unwrap().drain(..) {
+            if write && addr == 0xFCD0 {
+                failures = Some(value);
+            }
+        }
+        if failures.is_some() {
+            break;
+        }
+    }
+    assert_eq!(
+        failures,
+        Some(0),
+        "failures reported at &FCD0:\n{}",
+        bbc.screen_text()
+    );
+}
+
+#[test]
+fn dp111_6502_timing_passes() {
+    dp111("6502timing.ssd");
+}
+
+#[test]
+fn dp111_6502_timing_with_1mhz_bus_passes() {
+    dp111("6502timing1M.ssd");
+}
+
+// ---- scarybeasts' VIA tests, as collected in jsbeeb's tests/integration/via.js -------------------
+//
+// Each is a BASIC program that leaves its results at &100, with the result of a real BBC stated in the
+// test. The programs are parsed out of the fetched `via.js` here, so none of that text is in this repo.
+
+struct ViaCase {
+    name: String,
+    program: String,
+    expected: Vec<u8>,
+}
+
+fn via_cases() -> Option<Vec<ViaCase>> {
+    let js = String::from_utf8(ext("via.js")?).ok()?;
+    let mut cases = Vec::new();
+    let mut at = 0;
+    while let Some(i) = js[at..].find("runViaProgram(`") {
+        let start = at + i;
+        let body = start + "runViaProgram(`".len();
+        let end = body + js[body..].find('`')?;
+        let name_at = js[..start].rfind("it(\"")? + 4;
+        let name = js[name_at..name_at + js[name_at..].find('"')?].to_string();
+        let master = js[end + 1..].trim_start().starts_with(", \"Master\"");
+        let next_call = js[end..]
+            .find("runViaProgram(`")
+            .map_or(js.len(), |n| end + n);
+        let Some(found) = js[end..next_call].find("expectArray(testMachine, [") else {
+            at = end;
+            continue;
+        };
+        let exp_at = end + found + "expectArray(testMachine, [".len();
+        let exp_end = exp_at + js[exp_at..].find(']')?;
+        let expected = js[exp_at..exp_end]
+            .split(',')
+            .filter_map(|n| n.trim().parse().ok())
+            .collect();
+        let program: String = js[body..end]
+            .replace("${resultAddress}", "256")
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .enumerate()
+            .map(|(n, l)| format!("{} {}\n", (n + 1) * 10, l))
+            .collect();
+        if !master {
+            cases.push(ViaCase {
+                name,
+                program: program + "RUN\n",
+                expected,
+            });
+        }
+        at = exp_end;
+    }
+    Some(cases)
+}
+
+fn run_via_case(index: usize) {
+    let Some(cases) = via_cases() else {
+        return skip("testdata/ext/via.js (scripts/fetch_testdata.sh)");
+    };
+    assert_eq!(cases.len(), 22, "parsed the Model B VIA tests from via.js");
+    let case = &cases[index];
+    let (Some(os), Some(basic)) = (os(), basic()) else {
+        return skip("roms");
+    };
+    let mut bbc = Bbc::new(&os);
+    bbc.bus.load_rom(15, &basic);
+    bbc.reset();
+    bbc.run_frames(150);
+    bbc.type_text(&case.program);
+    bbc.run_until_typed(30_000);
+    bbc.run_frames(400);
+    let got: Vec<u8> = (0..case.expected.len())
+        .map(|i| bbc.peek(0x100 + i as u16))
+        .collect();
+    assert_eq!(got, case.expected, "{} (real BBC values)", case.name);
+}
+
+macro_rules! via_tests {
+    ($($name:ident = $index:expr,)*) => {
+        $(#[test] fn $name() { run_via_case($index); })*
+    };
+}
+
+via_tests! {
+    via_ac1_acr_write_restarts_timer = 0,
+    via_ac2_acr_write_at_expiry_1 = 1,
+    via_ac3_acr_write_at_expiry_2 = 2,
+    via_ac4_acr_to_one_shot_after_expiry = 3,
+    via_ac5_acr_to_continuous_after_expiry = 4,
+    via_ac6_acr_write_at_irq_time_1 = 5,
+    via_ac7_acr_write_at_irq_time_2 = 6,
+    via_c1 = 7,
+    via_c2 = 8,
+    via_c3 = 9,
+    via_c4_model_b = 10,
+    via_c5 = 11,
+    via_i1_t1lh_write_clears_interrupt_in_one_shot = 12,
+    via_i2_timer_interrupt_when_ifr_cleared_at_same_time = 13,
+    via_pb2_pb7_does_not_toggle_outside_pb7_mode = 14,
+    via_pb7_user_via_checks = 15,
+    via_t11_t1_across_expiry = 16,
+    via_t12_t1_latch_write_versus_expiry = 17,
+    via_t21_t2_pulse_counting = 18,
+    via_t22_t2_past_expiry = 19,
+    via_t23_freezing_and_starting_t2 = 20,
+    via_pb6_manually_induced_pulses_are_not_counted = 21,
+}

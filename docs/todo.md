@@ -10,43 +10,24 @@
 - Speed: about 7x real time headless on Apple silicon; profile the per-tick path if more is wanted.
 
 
-## Passing jsbeeb's hardware-derived tests (plan, 2026-12-18)
+## jsbeeb's hardware-derived tests (status 2026-12-18)
 
-Status against the Model B tests in jsbeeb's suite (jsbeeb is GPL: fetch, never commit):
+Run by `tests/timing.rs` (data from `scripts/fetch_testdata.sh`; jsbeeb and dp111 are GPL, fetched, never committed).
 
 | Test | Result |
 |---|---|
 | Tom Seddon 6502 timing (81 cases) | pass |
-| dp111 6502timing and 6502timing1M (DFS discs from dp111/6502Timing) | pass (0 failures) |
-| RmwX (`*TIMINGS`, bytes at &100) | pass, exact |
-| bcdtest | pass |
-| scarybeasts VIA tests (22 BASIC programs in jsbeeb `tests/integration/via.js`, results stated as "REAL BBC") | 17 pass; fail: AC1, AC3, AC6, T23, T.VIA.PB6 |
-| TestTimings (`TestTimingsResults`) | 24 of 26 rows; rows 0, 1 fail |
-| Irq-Timing (no assertion in jsbeeb; README says ~1068) | ~1200 |
-| Elite split (our own test) | a few us early, hidden before by a hack |
+| dp111 6502timing, 6502timing1M | pass |
+| RmwX, bcdtest | pass |
+| scarybeasts VIA tests (22, real-BBC values) | pass (22 of 22) |
+| TestTimings (jsbeeb's own expectations) | 20 of 26 rows; rows 0, 1, 9, 10, 13, 14 differ (conflict with VIA test I2) |
+| Irq-Timing | ~1200 against ~1068 (README only; cause unknown) |
+| Elite split (our test) | a few us early (no hack any more) |
 
-Not applicable (Master/65C12/Tube/WD1770/Atom) or not Model B: nops.js, Master variants, tube, wd-fdc.
-Not assessed yet: via.js "matches beebjit's timing ROM", `dram-refresh`, `pixel-grid`, `screen-address`
-(jsbeeb APIs, would need our own equivalents), `tests/hardware/{crtc-interlace,teletext}` (hardware
-reference captures), Dormann functional tests (belong to the m6502 crate), `protection.js` (needs game discs).
-
-Key finding: AC1 passes only if the T1 interrupt flag appears at N+2 clocks (as the real chip shows it to
-a register read), yet TestTimings rows needed the flag one clock later. The two disagree, so the extra
-flag delay I added compensates for something else: most likely **where the CPU samples the IRQ line
-relative to the bus cycle and the VIA tick** (we tick the VIAs on even ticks, before the access; m6502
-polls before the last cycle).
-
-Plan:
-1. Remove the extra T1 flag delay and make AC1 pass. Then fix the interrupt-sampling model (VIA output
-   to CPU poll, within the cycle) until TestTimings rows 0 and 1 pass as well. Check each step against
-   AC1-AC7, I1, I2, TestTimings, Seddon, dp111, and Irq-Timing.
-2. AC3/AC6: ACR writes at the instant of T1 expiry (the "justhit" case): decide the same-clock
-   ordering from the AC tests, which have real-BBC expectations, instead of guessing.
-3. T23 and T.VIA.PB6: T2 when frozen and restarted, and PB6 pulse counting (our T2 ignores manually
-   induced PB6 pulses wrongly: we never count down by 1 per 2 pulses).
-4. Irq-Timing (~18 us per interrupt too slow) and Elite's split (~3 us early) may share a cause with 1;
-   re-measure both after 1 and only then decide whether anything is left.
-5. Bring everything into `tests/timing.rs`: extend `scripts/fetch_testdata.sh` to fetch dp111's discs and
-   `via.js`, and to extract the 22 BASIC programs and expected bytes into `testdata/ext/via/`;
-   RmwX, bcdtest and dp111 as plain tests. Known failures are listed so a regression is visible.
-6. Later: the beebjit timing ROM check, CRTC interlace and teletext hardware discs.
+Next:
+1. Irq-Timing (~18 us per interrupt too slow) and Elite's split (~3 us early): re-measure and look for a
+   shared cause (bus stretching phase, interrupt entry, video/CPU phase).
+2. The six TestTimings rows: find whether jsbeeb or we are wrong with a hardware test of the same
+   situation (a read or write of the T1 counter in the clock the flag sets).
+3. Not yet run: via.js "matches beebjit's timing ROM", jsbeeb's `tests/hardware/{crtc-interlace,teletext}`,
+   6845-tests (needs 64tass + Python 2), `dram-refresh`/`pixel-grid`/`screen-address` need our own equivalents.

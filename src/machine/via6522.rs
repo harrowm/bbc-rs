@@ -78,6 +78,9 @@ pub struct Via {
     t1_justhit: bool,
     t2_hold: bool,
     pb6_was_high: bool,
+    /// ACR bit 5 as the timer saw it on the previous clock: switching T2 to or from pulse counting takes
+    /// effect a clock after the write (scarybeasts T23: a real BBC reads 251, 249).
+    t2_pulse_q: bool,
 
     shift_register: u8,
     shift_count: u8,
@@ -123,6 +126,7 @@ impl Via {
             t1_justhit: false,
             t2_hold: false,
             pb6_was_high: true,
+            t2_pulse_q: false,
             shift_register: 0,
             shift_count: 0,
             shift_divider: 0,
@@ -306,12 +310,17 @@ impl Via {
     }
 
     fn tick_timer2(&mut self) {
+        let pulse_counting = self.t2_pulse_q;
+        self.t2_pulse_q = self.aux_control & ACR_T2_PULSE_COUNT != 0;
         if self.t2_hold {
             self.t2_hold = false;
             return;
         }
-        if self.aux_control & ACR_T2_PULSE_COUNT != 0 {
-            let high = self.input_b & 0x40 != 0;
+        if pulse_counting {
+            // PB6 as the pin sees it: our own output if DDRB makes it one (a real BBC counts the
+            // falling edge made by switching PB6 to an output holding 0).
+            let pin = (self.output_b & self.direction_b) | (self.input_b & !self.direction_b);
+            let high = pin & 0x40 != 0;
             let falling = self.pb6_was_high && !high;
             self.pb6_was_high = high;
             if !falling {
@@ -453,6 +462,11 @@ impl Via {
                 self.start_shift();
             }
             0xB => {
+                // Switching to one-shot in the very clock the flag sets makes that timeout the one
+                // shot (scarybeasts AC3 and AC6).
+                if value & ACR_T1_FREE_RUN == 0 && self.t1_justhit {
+                    self.t1_armed = false;
+                }
                 self.aux_control = value;
                 if (value >> 2) & 7 == 0 {
                     self.shift_running = false;

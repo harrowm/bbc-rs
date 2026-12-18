@@ -8,12 +8,16 @@ BASE="https://raw.githubusercontent.com/mattgodbolt/jsbeeb/$SHA"
 DIR="$(cd "$(dirname "$0")/.." && pwd)/testdata/ext"
 mkdir -p "$DIR"
 
-fetch() { # path-in-repo  filename  sha256
+fetch() { # path-in-jsbeeb-repo  filename  sha256
+    fetch_url "$BASE/$1" "$2" "$3"
+}
+
+fetch_url() { # url  filename  sha256
     out="$DIR/$2"
     if [ -f "$out" ] && [ "$(shasum -a 256 "$out" | cut -d' ' -f1)" = "$3" ]; then
         echo "ok      $2"; return
     fi
-    curl -fsSL "$BASE/$1" -o "$out.part"
+    curl -fsSL "$1" -o "$out.part"
     got="$(shasum -a 256 "$out.part" | cut -d' ' -f1)"
     if [ "$got" != "$3" ]; then rm -f "$out.part"; echo "BAD SHA $2 ($got)" >&2; exit 1; fi
     mv "$out.part" "$out"; echo "fetched $2"
@@ -28,3 +32,9 @@ fetch public/discs/bcdtest.ssd bcdtest.ssd a0c078210aedd3763fc67995f14a8cd03edc0
 fetch tests/hardware/crtc-interlace/interlace-restarts.ssd interlace-restarts.ssd 443db399d4f06f5a30d17e871af2755302c8b7a199cdff61662bf646b4c1e3c3
 # What jsbeeb expects TestTimings to print (its own regression data; origin not stated).
 fetch tests/integration/TestTimingsResults TestTimingsResults bf422160f4034d4fd08f7ebcb2c8b7dac1d032094d36ca04f59be6daf2409e99
+# The scarybeasts VIA tests (BASIC programs with real-BBC results inside), parsed by tests/timing.rs.
+fetch tests/integration/via.js via.js 75531504a7bef76708bab5a81c55e51df63e1aa45bb3ff2d8275a96e05d6bb51
+# dp111's 6502 timing discs (the jsbeeb suite runs these too); GPL-3.0.
+DP="https://raw.githubusercontent.com/dp111/6502Timing/2cb005d7c04eee011c43e0954d9243dcfc4f5ffb"
+fetch_url "$DP/6502timing.ssd" 6502timing.ssd c69941c5e607b8d3954b6f5e2006dd6790a61d2fc5a4abc8f5eda66be12f887c
+fetch_url "$DP/6502timing1M.ssd" 6502timing1M.ssd 2824451d75d8a84109204ee3b6ebdc1d40b3e827200aae75fb892f5cfcc9b48c
