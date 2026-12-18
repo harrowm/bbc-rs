@@ -16,7 +16,7 @@ fn boot(name: &str) -> Option<Bbc> {
 }
 
 /// Tom Seddon's 6502 timing tests: 81 cases of dead cycles, page crossings and 1 MHz bus stretching,
-/// each measured with a VIA timer on a real BBC. Every case must leave the timer exactly at zero.
+/// each measured with a VIA timer (the suite's README says it was validated on BBC hardware). Every case must leave the timer exactly at zero.
 #[test]
 fn seddon_6502_timing_tests_all_pass() {
     let Some(mut bbc) = boot("beeb_6502_timing_tests.ssd") else {
@@ -35,10 +35,11 @@ fn seddon_6502_timing_tests_all_pass() {
 
 /// Richard Talbot-Watkins' TestTimings: for 26 instruction sequences it records where a user VIA
 /// timer interrupt landed and what the VIA reported in the handler. `TestTimingsResults` is what a
-/// real BBC printed (recorded by jsbeeb). All rows match except the first two, where the interrupt
+/// jsbeeb expects (its own regression data: whether it was first recorded on hardware is not
+/// stated, so this checks agreement with jsbeeb, not proof about a real BBC). All rows match except the first two, where the interrupt
 /// flag is set in the same clock as the first write of a read-modify-write to the timer.
 #[test]
-fn talbot_watkins_test_timings_matches_a_real_bbc() {
+fn talbot_watkins_test_timings_matches_jsbeeb() {
     let (Some(mut bbc), Some(real)) = (boot("TestTimings.ssd"), ext("TestTimingsResults")) else {
         return skip("testdata/ext/TestTimings.ssd (scripts/fetch_testdata.sh)");
     };
@@ -80,7 +81,7 @@ fn talbot_watkins_test_timings_matches_a_real_bbc() {
 }
 
 /// The IRQ timing test: how long a fixed loop takes while a 418 us timer interrupt fires. A real BBC
-/// gives about 1068 (reported on the Stardot forum). We are slower, about 1200 (each interrupt costs
+/// gives about 1068 (jsbeeb's README, citing a Stardot forum thread; the MOS and DFS used are not stated). We are slower, about 1200 (each interrupt costs
 /// us roughly 18 us too much; cause not found, see docs/verify.md). This only guards against it
 /// getting worse.
 #[test]

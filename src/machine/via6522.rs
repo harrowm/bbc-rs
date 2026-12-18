@@ -283,8 +283,8 @@ impl Via {
                 }
             }
             // The counter reloads from the latches on every underflow, one-shot or free-running; in
-            // one-shot mode only the flag and PB7 are suppressed after the first. (Measured against a
-            // real BBC by jsbeeb's TestTimings.)
+            // one-shot mode only the flag and PB7 are suppressed after the first. (Agrees with jsbeeb's
+            // TestTimings expectations; not independently checked on hardware.)
             self.t1_reload_pending = true;
         }
         self.t1_counter = self.t1_counter.wrapping_sub(1);
@@ -569,7 +569,7 @@ mod tests {
     #[test]
     fn timer1_one_shot_interrupt_flag_appears_n_plus_3_clocks_after_the_write() {
         // One clock of hold after the write, N clocks to count down to zero, one to underflow and
-        // one more for the flag (checked against a real BBC by jsbeeb's TestTimings).
+        // one more for the flag (agrees with jsbeeb's TestTimings expectations).
         let mut via = Via::new();
         via.write(IER, 0xC0);
         via.write(T1C_L, 10);

@@ -15,14 +15,14 @@ Taken from memory of the Advanced User Guide and checked only by the MOS and the
   blanking after viewport line 231: the right border pixels of line 231 and the last few characters of
   separator line 232 are drawn in mode 5 colours. Needing exactly >= 6 ticks of extra latency to look
   right (and 0 ticks being qualitatively wrong) says a real latency is still missing somewhere; not found.
-- **VIA timers were checked against real-BBC data** (jsbeeb's TestTimings results, Tom Seddon's timing
-  tests). Changes that made them pass: after a T1C-H/T2C-H write the counter holds one clock; the T1
+- **VIA timers were checked against jsbeeb's TestTimings expectations** (its own regression data, not
+  confirmed as hardware captures) **and Tom Seddon's timing tests** (validated on hardware per their README). Changes that made them pass: after a T1C-H/T2C-H write the counter holds one clock; the T1
   interrupt flag appears one clock after the counter underflows; T1 reloads from its latch on every
   underflow even in one-shot mode; the ADC status bit 6 means "conversion complete" (the MOS 100 Hz
   routine never read results before); only the CRTC, ACIA, serial ULA, STATID, VIAs, ADC and FRED/JIM
   are 1 MHz devices (the video ULA, ROMSEL and 8271 are not stretched).
   Remaining: TestTimings rows 0 and 1 (an interrupt whose flag is set in the same clock as the first
-  write of an RMW to T1C-H) and Irq-Timing (we get ~1200 where a real BBC "gives 1068, 1066, 1072 ish";
+  write of an RMW to T1C-H) and Irq-Timing (we get ~1200 where jsbeeb's README says "a real Beeb gives 1068, 1066, 1072 ish";
   that is ~18 us too much time per interrupt, cause unknown).
 - The CRTC cursor is drawn as a full inverted character cell when any of ULA bits 5-7 is set; the real
   ULA has a width/segment scheme.
