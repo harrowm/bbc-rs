@@ -207,11 +207,8 @@ fn elite_split_does_not_corrupt_the_last_text_row() {
     let frame = bbc.framebuffer();
     let w = bbc_rs::machine::video::CANVAS_W;
     let count = |y: usize, colour: u32| (0..w).filter(|&x| frame[y * w + x] == colour).count();
-    // The dashboard starts at the first line (below y=150) that has yellow in it.
-    let dash = (150..300)
-        .find(|&y| count(y, 0xFFFF00) >= 8)
-        .expect("dashboard on screen");
-    for y in dash - 10..dash - 1 {
+    // Elite's CRTC setup puts the last text row on canvas lines 224-231 and the dashboard from 232.
+    for y in 216..232 {
         assert_eq!(
             count(y, 0xFF0000) + count(y, 0x00FF00),
             0,
@@ -219,7 +216,7 @@ fn elite_split_does_not_corrupt_the_last_text_row() {
         );
     }
     assert!(
-        (dash - 10..dash - 1).any(|y| count(y, 0xFFFFFF) > 20),
+        (216..232).any(|y| count(y, 0xFFFFFF) > 20),
         "the text row above the dashboard is still white text"
     );
 }
