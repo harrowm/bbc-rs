@@ -82,7 +82,7 @@ fn adval_reads_the_joystick_channels() {
     assert!(!text.contains("32768"), "{text}");
     assert!(
         text.lines()
-            .any(|l| l.trim().parse::<u32>().is_ok_and(|n| n > 60000 || n < 1000)),
+            .any(|l| l.trim().parse::<u32>().is_ok_and(|n| !(1000..=60000).contains(&n))),
         "{text}"
     );
 }
