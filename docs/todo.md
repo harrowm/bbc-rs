@@ -29,3 +29,10 @@ Next:
    shared cause (bus stretching phase, interrupt entry, video/CPU phase).
 2. Not yet run: via.js "matches beebjit's timing ROM", jsbeeb's `tests/hardware/{crtc-interlace,teletext}`,
    6845-tests (needs 64tass + Python 2), `dram-refresh`/`pixel-grid`/`screen-address` need our own equivalents.
+
+## CRTC and teletext hardware discs (2026-12-18)
+- `interlace-restarts.ssd`: passes except the "gap 1" rows (see verify.md). `tests/timing.rs::crtc_interlace_restarts_field_lengths`.
+- `teletext-tests.ssd` T1-T4 pass against the real-Master reference images; T5-T8 unchecked, T2 flashing rows
+  depend on flash phase. `tests/teletext.rs`.
+- Idea: an interleaved 624-row canvas (field 1 on even rows, field 2 on odd) would reproduce hardware's
+  half-line field offset (Elite split, MODE 7 interlace) but changes every y coordinate the tests use.

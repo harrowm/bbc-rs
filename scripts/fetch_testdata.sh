@@ -30,6 +30,7 @@ fetch public/discs/RmwX.ssd RmwX.ssd bcae56f8d41454923a7f9a474953a7ecbca7226e3cb
 fetch public/discs/rdaddr-race.ssd rdaddr-race.ssd 8b3d6a79a427f09d7b50bd6c40c156bdc70bdd803685c01e8a6617529223280b
 fetch public/discs/bcdtest.ssd bcdtest.ssd a0c078210aedd3763fc67995f14a8cd03edc037cdb2d78ce99cfc9857f12d3c7
 fetch tests/hardware/crtc-interlace/interlace-restarts.ssd interlace-restarts.ssd 443db399d4f06f5a30d17e871af2755302c8b7a199cdff61662bf646b4c1e3c3
+fetch tests/hardware/teletext/teletext-tests.ssd teletext-tests.ssd 28c83fbaeaa0b8a0891659ca15155483b1c1ed1551b56767c9ebf64de465244d
 # What jsbeeb expects TestTimings to print (its own regression data; origin not stated).
 fetch tests/integration/TestTimingsResults TestTimingsResults bf422160f4034d4fd08f7ebcb2c8b7dac1d032094d36ca04f59be6daf2409e99
 # The scarybeasts VIA tests (BASIC programs with real-BBC results inside), parsed by tests/timing.rs.

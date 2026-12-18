@@ -75,7 +75,9 @@ impl Video {
         let teletext = self.ula.teletext();
 
         if self.crtc.new_line {
-            self.y += 1;
+            if !self.crtc.dummy_ended {
+                self.y += 1;
+            }
             self.tele.start_line();
             if self.crtc.ra() == 0 {
                 self.tele.start_row();

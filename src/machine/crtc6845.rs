@@ -48,8 +48,26 @@ pub struct Crtc {
     /// Did the last tick end a scanline? / a frame?
     pub new_line: bool,
     pub new_frame: bool,
+    /// The scanline that just ended was a dummy raster: a display that counts lines from vsync should
+    /// not count it (a real TV puts the two fields half a line apart; ours has one line per field).
+    pub dummy_ended: bool,
     hsync: bool,
     vsync: bool,
+    /// TV fields seen so far (counted at each vsync start). With interlace sync (R8 bit 0) the vsync
+    /// that starts while this is even begins and ends half a scanline late, and every frame that ends
+    /// while it is odd (so the frame holding that vsync) gets one dummy raster: 312.5 lines per field. See jsbeeb's `tests/hardware/crtc-interlace`.
+    #[serde(default)]
+    field: u32,
+    /// Is the dummy raster being scanned?
+    #[serde(default)]
+    dummy_active: bool,
+    /// The vsync that is starting or ending does so mid-scanline.
+    #[serde(default)]
+    vsync_rise_half: bool,
+    #[serde(default)]
+    vsync_fall_half: bool,
+    #[serde(default)]
+    vsync_half: bool,
 }
 
 impl Crtc {
@@ -72,8 +90,14 @@ impl Crtc {
             vsync_lines: 0,
             new_line: false,
             new_frame: false,
+            dummy_ended: false,
             hsync: false,
             vsync: false,
+            field: 0,
+            dummy_active: false,
+            vsync_rise_half: false,
+            vsync_fall_half: false,
+            vsync_half: false,
         }
     }
 
@@ -149,6 +173,7 @@ impl Crtc {
     pub fn tick(&mut self) {
         self.new_line = false;
         self.new_frame = false;
+        self.dummy_ended = false;
 
         let r0 = self.regs[0] as u16;
         let r1 = self.regs[1] as u16;
@@ -173,6 +198,17 @@ impl Crtc {
             self.ma = self.ma.wrapping_add(1);
         }
 
+        if (self.vsync_rise_half || self.vsync_fall_half) && self.hcount == r0.div_ceil(2) {
+            if self.vsync_rise_half {
+                self.vsync_rise_half = false;
+                self.vsync = true;
+            }
+            if self.vsync_fall_half {
+                self.vsync_fall_half = false;
+                self.vsync = false;
+            }
+        }
+
         self.in_hdisplay = self.hcount < r1;
         if self.hcount == r2 {
             self.hsync = true;
@@ -190,20 +226,32 @@ impl Crtc {
         let r7 = self.regs[7] as u16;
 
         // Vertical sync scanline counting.
-        if self.vsync {
+        if self.vsync || self.vsync_rise_half {
             if self.vsync_lines > 0 {
                 self.vsync_lines -= 1;
             }
-            if self.vsync_lines == 0 {
-                self.vsync = false;
+            if self.vsync_lines == 0 && self.vsync {
+                if self.vsync_half {
+                    self.vsync_fall_half = true;
+                } else {
+                    self.vsync = false;
+                }
             }
+        }
+
+        if self.dummy_active {
+            // The dummy raster has ended: the frame restarts.
+            self.dummy_active = false;
+            self.dummy_ended = true;
+            self.start_frame();
+            return;
         }
 
         if self.adjust_active {
             // In the adjust period: R5 extra scanlines after the last row.
             self.raster += 1;
             if self.raster >= r5 {
-                self.start_frame();
+                self.finish_frame();
             }
             return;
         }
@@ -217,7 +265,7 @@ impl Crtc {
                     self.raster = 0;
                     return;
                 }
-                self.start_frame();
+                self.finish_frame();
                 return;
             }
             self.vcount += 1;
@@ -234,10 +282,33 @@ impl Crtc {
         if self.vcount == r6 {
             self.in_vdisplay = false;
         }
-        if self.vcount == r7 && !self.vsync {
+        if self.vcount == r7 && !self.vsync && !self.vsync_rise_half {
+            self.begin_vsync();
+        }
+    }
+
+    /// Start a vertical sync pulse. With interlace sync, one that starts in an odd field is half a
+    /// scanline late at both ends.
+    fn begin_vsync(&mut self) {
+        let w = (self.regs[3] >> 4) & 0x0F;
+        self.vsync_lines = if w == 0 { 16 } else { w };
+        self.vsync_half = self.regs[8] & 1 != 0 && self.field & 1 == 0;
+        self.field = self.field.wrapping_add(1);
+        if self.vsync_half {
+            self.vsync_rise_half = true;
+        } else {
             self.vsync = true;
-            let w = (self.regs[3] >> 4) & 0x0F;
-            self.vsync_lines = if w == 0 { 16 } else { w };
+        }
+    }
+
+    /// The last scanline of a frame is done: scan a dummy raster first if interlace sync asks for one.
+    fn finish_frame(&mut self) {
+        if self.regs[8] & 1 != 0 && self.field & 1 == 1 {
+            self.dummy_active = true;
+            self.adjust_active = false;
+            self.in_vdisplay = false;
+        } else {
+            self.start_frame();
         }
     }
 
@@ -250,10 +321,8 @@ impl Crtc {
         self.frame = self.frame.wrapping_add(1);
         self.new_frame = true;
         let r7 = self.regs[7] as u16;
-        if r7 == 0 && !self.vsync {
-            self.vsync = true;
-            let w = (self.regs[3] >> 4) & 0x0F;
-            self.vsync_lines = if w == 0 { 16 } else { w };
+        if r7 == 0 && !self.vsync && !self.vsync_rise_half {
+            self.begin_vsync();
         }
     }
 }
@@ -498,7 +567,7 @@ mod tests {
         }
         let mut lines = 0;
         let mut frames = 0;
-        for _ in 0..(64 * 312 * 4) {
+        for _ in 0..(64 * 313 * 6) {
             c.tick();
             if c.new_line {
                 lines += 1;
@@ -508,12 +577,44 @@ mod tests {
                 if frames == 2 {
                     lines = 0;
                 }
-                if frames == 3 {
+                if frames == 4 {
                     break;
                 }
             }
         }
-        assert_eq!(lines, 312);
+        // Interlace sync makes one of every two fields a dummy raster longer: 312 + 313 lines.
+        assert_eq!(lines, 625);
+    }
+
+    #[test]
+    fn interlace_sync_adds_one_dummy_raster_per_pair_of_fields_and_a_half_line_vsync() {
+        let mut c = mode4();
+        c.write_select(8);
+        c.write_register(1); // interlace sync, normal video
+        let (mut lines, mut frames, mut half_starts) = (0, 0, 0);
+        let mut prev_vsync = false;
+        for _ in 0..(64 * 313 * 8) {
+            c.tick();
+            if c.vsync() && !prev_vsync && c.hcount != 0 {
+                half_starts += 1; // vsync began part way through a scanline
+            }
+            prev_vsync = c.vsync();
+            if c.new_line {
+                lines += 1;
+            }
+            if c.new_frame {
+                frames += 1;
+                if frames == 2 {
+                    lines = 0;
+                    half_starts = 0;
+                }
+                if frames == 6 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(lines, 625 * 2);
+        assert_eq!(half_starts, 2, "every second vsync is half a line late");
     }
 
     #[test]

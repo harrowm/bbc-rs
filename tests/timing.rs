@@ -283,3 +283,71 @@ via_tests! {
     via_t23_freezing_and_starting_t2 = 20,
     via_pb6_manually_induced_pulses_are_not_counted = 21,
 }
+
+/// jsbeeb's CRTC interlace-restarts disc: the mean length, in 64 us lines, of a pair of TV fields for
+/// R8 = 0 or 1 and N short CRTC frames per field. The README table is what jsbeeb and beebjit
+/// produce; nobody has run the disc on hardware yet, so this is agreement with them. We match every
+/// row except "gap 1" with N > 0: the README says those 628 come from beebjit counting the dummy raster
+/// as the row R4+1, which is how it counts fields. We have no such row-based counter and give 626, 627
+/// and 629 (as for gap 2).
+#[test]
+fn crtc_interlace_restarts_field_lengths() {
+    let Some(mut bbc) = boot("interlace-restarts.ssd") else {
+        return skip("testdata/ext/interlace-restarts.ssd (scripts/fetch_testdata.sh)");
+    };
+    bbc.bus.io_trace = Some(Vec::new());
+    type_line(&mut bbc, "CHAIN \"TEST\"\n");
+    let mut done = false;
+    for _ in 0..4000 {
+        bbc.run_frames(1);
+        for (_, addr, _, write) in bbc.bus.io_trace.as_mut().unwrap().drain(..) {
+            done |= write && addr == 0xFCD0;
+        }
+        if done {
+            break;
+        }
+    }
+    assert!(done, "the disc finished:\n{}", bbc.screen_text());
+    let screen = bbc.screen_text();
+    // (R8, N, gap) -> lines per pair of fields
+    let want: &[(u32, u32, u32, f64)] = &[
+        (0, 0, 1, 624.0),
+        (0, 1, 1, 624.0),
+        (0, 2, 1, 624.0),
+        (0, 4, 1, 624.0),
+        (0, 0, 2, 624.0),
+        (0, 1, 2, 624.0),
+        (0, 2, 2, 624.0),
+        (0, 4, 2, 624.0),
+        (1, 0, 1, 625.0),
+        (1, 1, 1, 626.0), // jsbeeb and beebjit: 628 (see above)
+        (1, 2, 1, 627.0), // 628
+        (1, 4, 1, 629.0), // 628
+        (1, 0, 2, 625.0),
+        (1, 1, 2, 626.0),
+        (1, 2, 2, 627.0),
+        (1, 4, 2, 629.0),
+    ];
+    let rows: Vec<Vec<f64>> = screen
+        .lines()
+        .map(|l| {
+            l.split_whitespace()
+                .filter_map(|t| t.parse::<f64>().ok())
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| v.len() == 6)
+        .collect();
+    assert_eq!(rows.len(), want.len(), "{screen}");
+    for (row, &(r8, n, gap, lines)) in rows.iter().zip(want) {
+        assert_eq!(
+            (row[0] as u32, row[1] as u32, row[2] as u32),
+            (r8, n, gap),
+            "{screen}"
+        );
+        assert!(
+            (row[5] - lines).abs() < 0.2,
+            "R8={r8} N={n} gap={gap}: {} lines, expected {lines}\n{screen}",
+            row[5]
+        );
+    }
+}

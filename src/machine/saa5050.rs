@@ -30,6 +30,8 @@ struct State {
     double: bool,
     hold: bool,
     held: u8,
+    /// Whether the held mosaic was separated when it was seen: it is re-shown in that style.
+    held_separated: bool,
 }
 
 impl State {
@@ -44,6 +46,7 @@ impl State {
             double: false,
             hold: false,
             held: 0x20,
+            held_separated: false,
         }
     }
 }
@@ -51,8 +54,9 @@ impl State {
 #[derive(Clone, Debug)]
 pub struct Teletext {
     state: State,
-    /// Did the previous character row contain a double height character? Then this row shows the
-    /// bottom halves of its double-height characters.
+    /// Is this character row the lower half of a double-height pair? Then its double-height characters
+    /// show their bottom halves and its normal-height cells are blank. A row following a lower row starts
+    /// a fresh pair (T3, TRI1-TRI3 on jsbeeb's hardware test disc).
     prev_row_double: bool,
     row_has_double: bool,
     /// Frame counter for flash (set by the caller each frame).
@@ -76,7 +80,7 @@ impl Teletext {
 
     /// Start of a character row (raster line 0): remember whether the row just finished was double.
     pub fn start_row(&mut self) {
-        self.prev_row_double = self.row_has_double;
+        self.prev_row_double = self.row_has_double && !self.prev_row_double;
         self.row_has_double = false;
     }
 
@@ -94,14 +98,44 @@ impl Teletext {
         let mut out = [bg; CELL_WIDTH];
 
         if c < 0x20 {
-            // Control code: the cell shows a space, or the held mosaic if hold is on.
-            let mut shown = 0x20u8;
-            let held_graphic = st.hold && st.graphics;
-            if held_graphic {
-                shown = st.held;
+            // Codes that act on their own cell ("set-at"): Steady, Conceal, the two backgrounds and
+            // Hold. Everything else (colours, Flash, Release, size, separation) acts from the next cell.
+            // Each of these was read off a real BBC Master 128 (jsbeeb's teletext-tests disc, T1-T4).
+            if (c == 0x0D && !st.double) || (c == 0x0C && st.double) {
+                st.held = 0x20; // a size change forgets the held mosaic before its own cell is drawn
+                st.held_separated = false;
             }
-            // "Set-at" codes take effect after this cell; "set-after" take effect now.
-            let separated_before = st.separated;
+            match c {
+                0x09 => st.flash = false,
+                0x18 => st.conceal = true,
+                0x1C => st.bg = 0,
+                0x1D => st.bg = st.fg,
+                0x1E => st.hold = true,
+                _ => {}
+            }
+            let bg = super::videoula::rgb(st.bg);
+            // The cell shows the held mosaic (in the style it had when held, in the current colour) if
+            // Hold is on and the chip is in graphics; otherwise a space, which also forgets the held mosaic.
+            let show_held = st.hold && st.graphics;
+            let cell = if show_held {
+                mosaic(
+                    st.held,
+                    mosaic_line(st.double, self.prev_row_double, line),
+                    st.held_separated,
+                    st.fg,
+                    bg,
+                    st.conceal || (st.flash && !self.flash_phase),
+                )
+            } else {
+                [bg; CELL_WIDTH]
+            };
+            let clear_held = |st: &mut State| {
+                st.held = 0x20;
+                st.held_separated = false;
+            };
+            if !show_held {
+                clear_held(st);
+            }
             match c {
                 0x01..=0x07 => {
                     st.graphics = false;
@@ -109,7 +143,6 @@ impl Teletext {
                     st.conceal = false;
                 }
                 0x08 => st.flash = true,
-                0x09 => st.flash = false,
                 0x0C => st.double = false,
                 0x0D => {
                     st.double = true;
@@ -120,34 +153,39 @@ impl Teletext {
                     st.fg = c & 7;
                     st.conceal = false;
                 }
-                0x18 => st.conceal = true,
                 0x19 => st.separated = false,
                 0x1A => st.separated = true,
-                0x1C => st.bg = 0,
-                0x1D => st.bg = st.fg,
-                0x1E => st.hold = true,
                 0x1F => st.hold = false,
                 _ => {}
             }
-            if held_graphic {
-                let sep = separated_before;
-                return mosaic(shown, line, sep, st.fg, bg, st.flash && !self.flash_phase);
-            }
-            let _ = shown;
-            return out;
+            return cell;
         }
 
         let fg = super::videoula::rgb(st.fg);
+        if self.prev_row_double && !st.double {
+            // Normal-height cells on the lower row of a double-height pair are blank, but a mosaic still
+            // becomes the held one.
+            if st.graphics && !(0x40..0x60).contains(&c) {
+                st.held = c;
+                st.held_separated = st.separated;
+            }
+            return out;
+        }
         let hidden = st.conceal || (st.flash && !self.flash_phase);
         // In graphics mode codes 0x20-0x3F and 0x60-0x7F are mosaics; 0x40-0x5F stay letters.
         if st.graphics && !(0x40..0x60).contains(&c) {
             st.held = c;
-            return mosaic(c, line, st.separated, st.fg, bg, hidden);
+            st.held_separated = st.separated;
+            return mosaic(
+                c,
+                mosaic_line(st.double, self.prev_row_double, line),
+                st.separated,
+                st.fg,
+                bg,
+                hidden,
+            );
         }
-        if st.graphics {
-            // Blast-through capitals in graphics mode.
-            st.held = c;
-        }
+        // (Blast-through capitals in graphics mode leave the held mosaic alone.)
         if hidden {
             return out;
         }
@@ -236,6 +274,16 @@ fn smoothed() -> &'static [[u16; 20]; 96] {
 fn blend(a: u32, b: u32) -> u32 {
     let mix = |shift: u32| ((((a >> shift) & 0xFF) + ((b >> shift) & 0xFF)) / 2) << shift;
     mix(16) | mix(8) | mix(0) | (a & 0xFF00_0000)
+}
+
+/// The glyph line a mosaic shows on canvas line `line` of its row: double-height mosaics stretch each of
+/// their halves over a whole row.
+fn mosaic_line(double: bool, lower_row: bool, line: usize) -> usize {
+    if double {
+        (line + if lower_row { GLYPH_LINES } else { 0 }) / 2
+    } else {
+        line
+    }
 }
 
 fn mosaic(

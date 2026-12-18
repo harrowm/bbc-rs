@@ -53,3 +53,25 @@ Taken from memory of the Advanced User Guide and checked only by the MOS and the
   ticks each and the mode change lands anywhere from line 231.8 to 234 instead of a steady 231.8. Checked: one
   NMI and one FE84 read per byte, 128 ticks apart. We believe a real BBC does the same with this DFS, but have
   not compared with hardware. A faster NMI handler (DFS 1.20?) would reduce it.
+
+## Interlace sync and the Elite split (2026-12-18)
+
+The MOS programs R8 = &01 in modes 0-6 and Elite keeps it, so every mode is in interlace sync: 312.5 lines
+per field, 50.00 Hz exactly. We model it as the 6845 datasheet and jsbeeb do: a dummy raster after the frame
+that ends on an odd field, and the vsync that starts on an even field half a scanline late at both ends.
+Field lengths are now 20000 us (they were 19968). jsbeeb's `crtc-interlace` disc agrees for R8 = 0 and for
+R8 = 1 with N = 0 or gap 2 (625 / 626 / 627 / 629 lines per pair of fields). Its "gap 1" rows give 628 in
+jsbeeb and beebjit because they count fields from the dummy raster as row R4 + 1; we give 626 / 627 / 629.
+Nobody has run that disc on hardware.
+
+Consequence for Elite: its split is timed from the vsync interrupt, which is half a line later in every
+second field. On a real TV the second field is also drawn half a line lower, so the split looks the same.
+Our canvas has one row per scan line and no half-line offset (the dummy raster is not counted in the
+beam's y), so the split lands about half a line earlier in those fields, and the separator or the right
+border pixel of the line above can flicker at 25 Hz. A canvas with both fields interleaved (624 rows) would
+show it as hardware does; not done.
+
+The teletext hardware disc (`teletext-tests.ssd`, T1-T4) now matches jsbeeb's real-Master reference images
+(see `tests/teletext.rs`): Hold Graphics repeats the held mosaic in its own separated/contiguous style,
+set-at versus set-after codes, double-height pairs blank normal-height cells on the lower row, and a size
+change forgets the held mosaic. T5-T8 are not asserted (glyph shapes, flash phase, row edges, MODE 4 start).
