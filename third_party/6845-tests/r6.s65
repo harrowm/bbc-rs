@@ -1,0 +1,81 @@
+;-------------------------------------------------------------------------
+; This code is free software: you can redistribute it and/or modify it
+; under the terms of the GNU General Public License as published by
+; the Free Software Foundation, either version 3 of the License, or
+; (at your option) any later version.
+
+; This code is distributed in the hope that it will be useful, but
+; WITHOUT ANY WARRANTY; without even the implied warranty of
+; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+; General Public License for more details.
+
+; You should have received a copy of the GNU General Public License
+; along with this code. If not, see <https://www.gnu.org/licenses/>.
+;-------------------------------------------------------------------------
+
+draw_timer_adjustment=0
+
+;-------------------------------------------------------------------------
+
+                .include "framework.s65"
+                
+;-------------------------------------------------------------------------
+
+                .section zp
+                .send zp
+
+;-------------------------------------------------------------------------
+
+                .section code
+
+;-------------------------------------------------------------------------
+
+fx_init_1: .proc
+                jsr load_mode2_screen
+
+                rts
+                .pend
+
+;-------------------------------------------------------------------------
+
+fx_init_2: .proc
+                rts
+                .pend
+
+;-------------------------------------------------------------------------
+
+fx_update: .proc
+                lda #mode2_palette(0,1)
+                sta video_palette
+                
+                lda #mode2_palette(7,7)
+                sta video_palette
+
+                rts
+                
+                .pend
+
+;-------------------------------------------------------------------------
+
+                .align 256
+fx_draw: .proc
+                ; Wait for row 1.
+                .nops 18*128
+                
+                lda #mode2_palette(0,4)
+                sta video_palette
+
+                ; The row counter compares equal, and the display is
+                ; immediately shortened.
+                .set_crtc 6,2
+
+                ; The CRTC is now in some kind of end of frame state.
+                .set_crtc 6,8
+
+                rts
+                .pend
+                
+;-------------------------------------------------------------------------
+                
+                .send code
+                
