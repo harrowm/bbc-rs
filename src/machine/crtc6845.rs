@@ -19,6 +19,17 @@ const REGISTER_MASK: [u8; REGISTER_COUNT] = [
     0xFF, 0xFF,
 ];
 
+/// Which 6845 is fitted. They agree for every sane programming and differ in corner cases that
+/// Tom Seddon's `6845-tests` photographed on real chips (README, "VL6845/HD6845 discrepancies").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CrtcType {
+    /// Hitachi HD6845: the usual Model B part. The default.
+    #[default]
+    Hd6845,
+    /// VLSI VL6845 (also fitted to some machines).
+    Vl6845,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Crtc {
     pub regs: [u8; REGISTER_COUNT],
@@ -68,6 +79,19 @@ pub struct Crtc {
     vsync_fall_half: bool,
     #[serde(default)]
     vsync_half: bool,
+    #[serde(default)]
+    kind: CrtcType,
+    /// Scanlines since the last frame start, and the length of the last whole frame.
+    #[serde(default)]
+    line_count: u32,
+    #[serde(default)]
+    last_frame_lines: u32,
+    /// VL6845 only reads R4 during row 0 and compares against that copy for the rest of the frame.
+    #[serde(default)]
+    r4_latch: u8,
+    /// Frames counted for cursor flash (the HD6845 counts at R6, the VL6845 at R4).
+    #[serde(default)]
+    flash_count: u32,
 }
 
 impl Crtc {
@@ -98,7 +122,25 @@ impl Crtc {
             vsync_rise_half: false,
             vsync_fall_half: false,
             vsync_half: false,
+            kind: CrtcType::default(),
+            line_count: 0,
+            last_frame_lines: 0,
+            r4_latch: 0,
+            flash_count: 0,
         }
+    }
+
+    pub fn set_type(&mut self, kind: CrtcType) {
+        self.kind = kind;
+    }
+
+    /// How many scanlines the last complete CRTC frame had (counting the dummy raster).
+    pub fn last_frame_lines(&self) -> u32 {
+        self.last_frame_lines
+    }
+
+    pub fn kind(&self) -> CrtcType {
+        self.kind
     }
 
     pub fn write_select(&mut self, value: u8) {
@@ -164,8 +206,8 @@ impl Crtc {
         match (self.regs[10] >> 5) & 3 {
             0 => true,
             1 => false,
-            2 => self.frame & 8 != 0,
-            _ => self.frame & 16 != 0,
+            2 => self.flash_count & 8 != 0,
+            _ => self.flash_count & 16 != 0,
         }
     }
 
@@ -209,7 +251,11 @@ impl Crtc {
             }
         }
 
-        self.in_hdisplay = self.hcount < r1;
+        // R1 = 0: the VL6845 still shows the first column. R1 > R0: the HD6845 hides the final column.
+        self.in_hdisplay = match self.kind {
+            CrtcType::Vl6845 => self.hcount < r1.max(1),
+            CrtcType::Hd6845 => self.hcount < r1 && !(r1 > r0 && self.hcount == r0),
+        };
         if self.hcount == r2 {
             self.hsync = true;
             let width = r3 & 0x0F;
@@ -220,10 +266,22 @@ impl Crtc {
     /// Called when the horizontal counter wraps: step the scanline, row and frame counters.
     fn end_of_line(&mut self, r9: u16) {
         self.new_line = true;
-        let r4 = self.regs[4] as u16;
+        self.line_count += 1;
+        if self.kind == CrtcType::Vl6845 && self.vcount == 0 {
+            self.r4_latch = self.regs[4];
+        }
+        let r4 = match self.kind {
+            CrtcType::Vl6845 => self.r4_latch as u16,
+            CrtcType::Hd6845 => self.regs[4] as u16,
+        };
         let r5 = self.regs[5] as u16;
         let r6 = self.regs[6] as u16;
         let r7 = self.regs[7] as u16;
+
+        // R6 = 0: the HD6845 shows the first scanline (the VL6845 shows nothing).
+        if self.kind == CrtcType::Hd6845 && self.regs[6] == 0 && self.vcount == 0 {
+            self.in_vdisplay = false;
+        }
 
         // Vertical sync scanline counting.
         if self.vsync || self.vsync_rise_half {
@@ -285,6 +343,9 @@ impl Crtc {
     fn after_row_change(&mut self, r6: u16, r7: u16) {
         if self.vcount == r6 {
             self.in_vdisplay = false;
+            if self.kind == CrtcType::Hd6845 {
+                self.flash_count = self.flash_count.wrapping_add(1);
+            }
         }
         if self.vcount == r7 && !self.vsync && !self.vsync_rise_half {
             self.begin_vsync();
@@ -317,12 +378,17 @@ impl Crtc {
     }
 
     fn start_frame(&mut self) {
+        self.last_frame_lines = self.line_count;
+        self.line_count = 0;
         self.adjust_active = false;
         self.raster = 0;
         self.vcount = 0;
         self.row_start = ((self.regs[12] as u16) << 8) | self.regs[13] as u16;
-        self.in_vdisplay = self.regs[6] != 0;
+        self.in_vdisplay = self.regs[6] != 0 || self.kind == CrtcType::Hd6845;
         self.frame = self.frame.wrapping_add(1);
+        if self.kind == CrtcType::Vl6845 {
+            self.flash_count = self.flash_count.wrapping_add(1);
+        }
         self.new_frame = true;
         let r7 = self.regs[7] as u16;
         if r7 == 0 && !self.vsync && !self.vsync_rise_half {
@@ -530,14 +596,14 @@ mod tests {
         c.write_register(0x20); // cursor off
         assert!(!c.cursor_active());
         c.write_register(0x20);
-        c.frame = 8;
+        c.flash_count = 8;
         c.write_select(10);
         c.write_register(0x40); // blink 1/32
-        assert!(c.cursor_active() == (c.frame & 8 != 0));
-        c.frame = 0;
+        assert!(c.cursor_active() == (c.flash_count & 8 != 0));
+        c.flash_count = 0;
         assert!(!c.cursor_active());
         c.write_register(0x60);
-        c.frame = 16;
+        c.flash_count = 16;
         assert!(c.cursor_active());
     }
 
@@ -641,6 +707,105 @@ mod tests {
             }
         }
         assert_eq!(starts.len(), 1, "every row starts at {starts:?}");
+    }
+
+    fn variant(kind: CrtcType) -> Crtc {
+        let mut c = mode4();
+        c.set_type(kind);
+        c
+    }
+
+    fn set(c: &mut Crtc, r: u8, v: u8) {
+        c.write_select(r);
+        c.write_register(v);
+    }
+
+    fn displayed_chars_on_a_line(c: &mut Crtc) -> usize {
+        tick_n(c, 64);
+        let mut n = 0;
+        for _ in 0..64 {
+            n += c.in_hdisplay as usize;
+            c.tick();
+        }
+        n
+    }
+
+    #[test]
+    fn r1_zero_shows_a_column_only_on_the_vl6845() {
+        let mut hd = variant(CrtcType::Hd6845);
+        set(&mut hd, 1, 0);
+        assert_eq!(displayed_chars_on_a_line(&mut hd), 0);
+        let mut vl = variant(CrtcType::Vl6845);
+        set(&mut vl, 1, 0);
+        assert_eq!(displayed_chars_on_a_line(&mut vl), 1);
+    }
+
+    #[test]
+    fn r1_above_r0_hides_the_final_column_only_on_the_hd6845() {
+        let mut hd = variant(CrtcType::Hd6845);
+        set(&mut hd, 1, 255);
+        assert_eq!(displayed_chars_on_a_line(&mut hd), 63);
+        let mut vl = variant(CrtcType::Vl6845);
+        set(&mut vl, 1, 255);
+        assert_eq!(displayed_chars_on_a_line(&mut vl), 64);
+    }
+
+    #[test]
+    fn r6_zero_shows_one_scanline_only_on_the_hd6845() {
+        for (kind, lines) in [(CrtcType::Hd6845, 1), (CrtcType::Vl6845, 0)] {
+            let mut c = variant(kind);
+            set(&mut c, 6, 0);
+            let mut shown = 0;
+            let mut frames = 0;
+            for _ in 0..(64 * 312 * 3) {
+                c.tick();
+                if c.new_frame {
+                    frames += 1;
+                    shown = 0;
+                }
+                if frames >= 1 && c.new_line && c.in_vdisplay {
+                    shown += 1;
+                }
+                if frames == 2 {
+                    break;
+                }
+            }
+            assert_eq!(shown, lines, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn vl6845_reads_r4_only_in_row_zero() {
+        // R4 is changed to 5 part way down a frame that began with R4 = 38.
+        for (kind, ends_early) in [(CrtcType::Hd6845, true), (CrtcType::Vl6845, false)] {
+            let mut c = variant(kind);
+            tick_n(&mut c, 64 * 312 * 2);
+            while !c.new_frame {
+                c.tick();
+            }
+            tick_n(&mut c, 64 * 8 * 20); // twenty rows in
+            set(&mut c, 4, 25);
+            let mut lines = 20 * 8;
+            while !c.new_frame {
+                c.tick();
+                lines += c.new_line as u32 as usize;
+            }
+            // HD: the live compare sees R4 = 25 on row 25 and ends the frame there; VL: it keeps its latched 38.
+            assert_eq!(lines < 300, ends_early, "{kind:?}: frame of {lines} lines");
+        }
+    }
+
+    #[test]
+    fn cursor_flash_counts_at_r6_on_the_hd6845_and_at_r4_on_the_vl6845() {
+        // With R6 > R4 the row counter never reaches R6, so only the VL6845 ever advances the flash.
+        for (kind, advances) in [(CrtcType::Hd6845, false), (CrtcType::Vl6845, true)] {
+            let mut c = variant(kind);
+            set(&mut c, 6, 100);
+            tick_n(&mut c, 64 * 312 * 4);
+            let before = c.flash_count;
+            tick_n(&mut c, 64 * 312 * 4);
+            assert_eq!(c.flash_count != before, advances, "{kind:?}");
+        }
     }
 
     #[test]

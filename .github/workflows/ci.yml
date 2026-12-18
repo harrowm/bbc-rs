@@ -15,6 +15,8 @@ jobs:
       # The ROMs and games are not in the repository (and cannot be): tests that need them print SKIPPED.
       # The public timing discs are fetched at run time; they are skipped too without the ROMs.
       - run: ./scripts/fetch_testdata.sh
+      - run: sudo apt-get update && sudo apt-get install -y 64tass
+      - run: make -C third_party/6845-tests ssds
       - run: cargo test --release --no-default-features
   gui:
     runs-on: ubuntu-latest

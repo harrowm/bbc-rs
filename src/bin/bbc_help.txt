@@ -1,7 +1,8 @@
 bbc: BBC Micro Model B emulator
 
-  bbc [--disc FILE.ssd|dsd] [--disc2 FILE] [--tape FILE.uef] [--roms DIR] [--run "TEXT\n"] [--mute]
+  bbc [--disc FILE.ssd|dsd] [--disc2 FILE] [--tape FILE.uef] [--roms DIR] [--run "TEXT\n"] [--mute] [--crtc hd|vl]
 
+--crtc picks the 6845 fitted: hd (Hitachi HD6845, default) or vl (VLSI VL6845). They differ only in corner cases.
 ROMs are found in DIR (default roms/): an os*.rom, a basic*.rom and optionally a dfs*.rom.
 Keys: F1-F10 = f0-f9, F12 or Pause = BREAK, End = COPY, Backspace = DELETE, Insert = _ .
 Ctrl/Cmd+O open disc, +T open tape, +P pause, F11 save snapshot (bbc.snap), Ctrl/Cmd+L load it.

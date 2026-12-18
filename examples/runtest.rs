@@ -25,6 +25,9 @@ fn main() {
     let double = args[0].to_lowercase().ends_with(".dsd");
     bbc.insert_disc(0, std::fs::read(&args[0]).expect("disc"), double)
         .expect("disc image");
+    if std::env::var("CRTC").as_deref() == Ok("vl") {
+        bbc.set_crtc_type(bbc_rs::machine::crtc6845::CrtcType::Vl6845);
+    }
     bbc.reset();
     bbc.run_frames(150);
     bbc.type_text(&args[1].replace("\\n", "\n"));

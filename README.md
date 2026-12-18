@@ -86,6 +86,12 @@ Against other people's tests (all in `tests/timing.rs` and `tests/teletext.rs`):
 | jsbeeb teletext hardware disc, T1-T4, against real Master 128 captures | all data rows match |
 | jsbeeb CRTC interlace-restarts disc | 13 of 16 rows; the three "gap 1" rows differ from jsbeeb and beebjit (no hardware result exists) |
 | `Irq-Timing` | within 15% of jsbeeb's README figure, but about 12% slow; cause unknown |
+| Tom Seddon's 6845-tests (`third_party/6845-tests`, built with `make ssds`), on both chips | `r1=255`, `r1=0`, `r6=0` match his photographs of the HD6845 and VL6845; the other 16 discs run and draw but have no pass/fail rule to check (see below) |
+
+**6845 chip type.** The Hitachi HD6845 is the default; `--crtc vl` (or `Bbc::set_crtc_type`) selects the VLSI
+VL6845. They differ in: R1 = 0 (VL shows a column), R1 > R0 (HD hides the last column and neither advances the row
+address), R6 = 0 (HD shows one scanline), R4 (VL reads it only in row 0) and the cursor flash counter (HD counts at
+R6, VL at R4). Not modelled: the VL cursor oddity in the final column (the author's own logic is still "TBC").
 
 Our own tests: hand-assembled 6502 programs for each chip, MOS boot, BASIC, disc save/load, tape, and the three
 games (waiting for on-screen text, then checking the picture). Known deviations are in `docs/verify.md`;
@@ -97,7 +103,8 @@ open work is in `docs/todo.md`.
 src/machine/   bbc (bus + Bbc), via6522, crtc6845, videoula, video, saa5050, sn76489, fdc8271, disk,
                tape (ACIA + UEF), adc, keyboard, debug
 src/snapshot.rs, src/ui/ (window), src/bin/bbc.rs
-tests/         boot, hardware (hand-assembled programs), software, games, tape, api, timing, teletext
+tests/         boot, hardware (hand-assembled programs), software, games, tape, api, timing, teletext, crtc_6845
+third_party/   6845-tests (GPL-3.0, Python 3 port of its build scripts); see its README
 ```
 
 ## Licence

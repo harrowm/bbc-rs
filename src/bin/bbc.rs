@@ -1,5 +1,5 @@
 //! `bbc`: the BBC Micro window. Usage:
-//! `bbc [--disc FILE.ssd|dsd] [--disc2 FILE] [--tape FILE.uef] [--roms DIR] [--run "TEXT\n"] [--mute]`
+//! `bbc [--disc FILE.ssd|dsd] [--disc2 FILE] [--tape FILE.uef] [--roms DIR] [--run "TEXT\n"] [--mute] [--crtc hd|vl]`
 //!
 //! Keys: F1-F10 are f0-f9, F12 / Pause is BREAK (hold SHIFT for a disc boot), End is COPY.
 //! Shortcuts: Cmd/Ctrl+O open a disc, Cmd/Ctrl+T open a tape, F11 saves a screenshot-less snapshot
@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use bbc_rs::machine::crtc6845::CrtcType;
 use bbc_rs::machine::{
     Bbc,
     video::{CANVAS_H, CANVAS_W},
@@ -32,6 +33,7 @@ struct Options {
     tape: Option<PathBuf>,
     run: Option<String>,
     mute: bool,
+    crtc: bbc_rs::machine::crtc6845::CrtcType,
 }
 
 fn parse_args() -> Options {
@@ -41,6 +43,7 @@ fn parse_args() -> Options {
         tape: None,
         run: None,
         mute: false,
+        crtc: Default::default(),
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -51,6 +54,16 @@ fn parse_args() -> Options {
             "--roms" => o.roms = args.next().map(Into::into).unwrap_or_else(|| "roms".into()),
             "--run" => o.run = args.next().map(|s| s.replace("\\n", "\n")),
             "--mute" => o.mute = true,
+            "--crtc" => {
+                o.crtc = match args.next().as_deref() {
+                    Some("hd" | "hd6845") => CrtcType::Hd6845,
+                    Some("vl" | "vl6845") => CrtcType::Vl6845,
+                    _ => {
+                        eprintln!("--crtc takes hd or vl");
+                        std::process::exit(2);
+                    }
+                }
+            }
             "-h" | "--help" => {
                 println!("{}", include_str!("bbc_help.txt"));
                 std::process::exit(0);
@@ -80,6 +93,7 @@ fn find_rom(dir: &Path, words: &[&str]) -> Option<Vec<u8>> {
 fn build_machine(o: &Options) -> Result<Bbc, String> {
     let os = find_rom(&o.roms, &["os"]).ok_or("no MOS ROM (an `os*.rom`) in the roms directory")?;
     let mut bbc = Bbc::new(&os);
+    bbc.set_crtc_type(o.crtc);
     bbc.bus.load_rom(
         15,
         &find_rom(&o.roms, &["basic"]).ok_or("no BASIC ROM (`basic*.rom`)")?,

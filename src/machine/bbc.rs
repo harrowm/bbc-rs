@@ -406,6 +406,11 @@ impl Bbc {
         bbc
     }
 
+    /// Choose which 6845 is fitted (default: the Hitachi HD6845).
+    pub fn set_crtc_type(&mut self, kind: super::crtc6845::CrtcType) {
+        self.bus.video.crtc.set_type(kind);
+    }
+
     pub fn reset(&mut self) {
         self.cpu.reset(&mut self.bus);
     }
