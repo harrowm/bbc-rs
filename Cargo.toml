@@ -1,0 +1,25 @@
+[package]
+name = "bbc-rs"
+version = "0.0.1"
+edition = "2024"
+description = "Cycle-accurate BBC Micro Model B emulator in Rust, built on the m6502 CPU crate"
+license = "GPL-2.0-only"
+keywords = ["bbc", "bbc-micro", "emulator", "6502", "retro"]
+categories = ["emulators"]
+# The ROMs and games are not ours: they are never published.
+exclude = ["roms", "disks", "tapes", "testdata", "scripts", "plan.md", "CLAUDE.md", "coverage-floors.txt"]
+
+[dependencies]
+m6502 = { version = "0.4", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["use-std"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
+[profile.test]
+opt-level = 3
+
+[profile.dev]
+opt-level = 1

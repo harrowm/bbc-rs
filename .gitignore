@@ -1,0 +1,11 @@
+/target
+/roms/*
+/disks/*
+/tapes/*
+/testdata/*
+!/roms/README.md
+!/disks/README.md
+!/tapes/README.md
+!/testdata/README.md
+.DS_Store
+zz_*.rs
