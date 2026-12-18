@@ -1,7 +1,6 @@
 # Open work
 
 - Interlace: alternate odd/even fields (frames are exactly 312 lines; real mode 7 is 312.5).
-- Teletext: real SAA5050 glyph shapes (needs the character ROM, which we do not have); lower case.
 - Cursor: the Video ULA's cursor width/segment scheme.
 - Tape: recording (SAVE to a `.uef`), UEF chunk types 0113/0114, baud rate other than 1200.
 - Disc: write timing and copy-protection tricks; `.dsd` side selection tests with a real double sided image.

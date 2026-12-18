@@ -18,4 +18,5 @@ Taken from memory of the Advanced User Guide and checked only by the MOS and the
   2 ms of motor spin-up noise are added to every tape.
 - Serial ULA: bit 7 motor, bit 6 RS423 select (the MOS writes `64` at reset).
 - 8271 timing is that of the Atom model in `atom-rs`: fixed seek and sector start delays, 64 us per byte.
-- Teletext glyphs are the 6847 font (lower case shows as upper case).
+- Teletext glyphs are Bedstead's SAA5050 bitmaps (CC0) with the chip's diagonal smoothing; the two interlaced
+  fields are shown as a 50% blend on one canvas line rather than as real interlace.

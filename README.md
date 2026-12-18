@@ -16,7 +16,7 @@ Runs, in the tests: **Elite** (including its mid-frame mode 4 / mode 5 split scr
 | Memory | 32 KB RAM, MOS 1.20, 16 sideways ROM slots, 1 MHz bus wait states for `FC00-FEFF` |
 | 6522 VIA x2 | timers, control lines, latching, handshake, shift register; system VIA wires the keyboard, sound, addressable latch, vsync, ADC |
 | 6845 CRTC + Video ULA | beam-accurate: pixels are drawn as the beam passes, so mid-frame palette and mode changes land on the right scanline |
-| SAA5050 teletext | mode 7 (glyph shapes are approximate; no teletext ROM is used) |
+| SAA5050 teletext | mode 7: real glyph shapes (Bedstead, CC0) with the chip's diagonal smoothing, all control codes |
 | SN76489 | 3 tones + noise, audio samples |
 | 8271 FDC | `.ssd` / `.dsd`, reads, writes, seeks, NMI-driven transfers (adapted from `atom-rs`) |
 | 6850 ACIA + serial ULA | cassette, `.uef` (plain or gzip) playback |
@@ -77,6 +77,6 @@ tests/         boot, hardware (hand-assembled programs), software, games, tape, 
 
 MIT OR Apache-2.0, at your option (`LICENSE-MIT`, `LICENSE-APACHE`).
 
-**Provenance caveat before publishing:** `via6522.rs`, `fdc8271.rs`, `disk.rs`, `font.rs` and `ui/audio.rs` started as
+**Provenance caveat before publishing:** `via6522.rs`, `fdc8271.rs`, `disk.rs` and `ui/audio.rs` started as
 copies from the owner's `atom-rs`, which is GPL-2.0-only and says parts were adapted from Atomulator. See
 `docs/decisions.md` D1.

@@ -86,6 +86,61 @@ pub fn matrix_code(key: Key) -> Option<u8> {
     })
 }
 
+/// Does this key type a character on the host (so the character, not the position, can decide)?
+pub fn produces_text(key: Key) -> bool {
+    use Key::*;
+    matches!(
+        key,
+        A | B
+            | C
+            | D
+            | E
+            | F
+            | G
+            | H
+            | I
+            | J
+            | K
+            | L
+            | M
+            | N
+            | O
+            | P
+            | Q
+            | R
+            | S
+            | T
+            | U
+            | V
+            | W
+            | X
+            | Y
+            | Z
+            | Num0
+            | Num1
+            | Num2
+            | Num3
+            | Num4
+            | Num5
+            | Num6
+            | Num7
+            | Num8
+            | Num9
+            | Minus
+            | Equals
+            | Backslash
+            | Backtick
+            | OpenBracket
+            | CloseBracket
+            | Semicolon
+            | Quote
+            | Comma
+            | Period
+            | Slash
+            | Space
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,6 +231,25 @@ mod tests {
             let code = matrix_code(key).unwrap_or_else(|| panic!("{key:?} unmapped"));
             assert!(seen.insert(code), "{key:?} duplicates code {code:02X}");
         }
+    }
+
+    #[test]
+    fn only_printing_keys_produce_text() {
+        assert!(produces_text(Key::Num8) && produces_text(Key::Semicolon));
+        assert!(
+            !produces_text(Key::Enter) && !produces_text(Key::F1) && !produces_text(Key::ArrowUp)
+        );
+    }
+
+    #[test]
+    fn typed_symbols_map_by_character() {
+        // `*` is SHIFT + the BBC's `:` key, `!` is SHIFT + 1, however the host produced them.
+        assert_eq!(k::ascii_to_key('*').map(|(_, s)| s), Some(true));
+        assert_eq!(
+            k::ascii_to_key('!'),
+            Some((matrix_code(Key::Num1).unwrap(), true))
+        );
+        assert_eq!(k::ascii_to_key(':').map(|(_, s)| s), Some(false));
     }
 
     #[test]

@@ -7,9 +7,14 @@
 //! *next* cell on the line, except that the new-background and some others act as documented.
 //!
 //! Cells are 6 pixels wide by 10 scanlines; a CRTC row of 19 raster lines maps onto the 10 glyph
-//! lines. Glyph shapes come from the 6847 font (`font.rs`): *(verify)* lower case looks like upper.
+//! lines. Glyph shapes are the SAA5050's own (`teletext_font.rs`), smoothed the way the chip does it:
+//! each 5 x 9 glyph is expanded to 12 x 20 sub-pixels, with a half-pixel added to every 2 x 2 diagonal.
+//! Our canvas has one field's worth of lines, so each canvas line shows the average of the two
+//! sub-rows that the real chip would put in the two interlaced fields.
 
-use super::font::{FONT, GLYPH_HEIGHT};
+use std::sync::OnceLock;
+
+use super::teletext_font::GLYPHS;
 
 pub const CELL_WIDTH: usize = 12; // output pixels per character cell (6 pixels, doubled)
 pub const GLYPH_LINES: usize = 10;
@@ -146,31 +151,26 @@ impl Teletext {
         if hidden {
             return out;
         }
-        // Alphanumeric glyph, double height if requested.
-        let mut gline = line;
-        if st.double {
-            self.row_has_double = true;
-            let half = if self.prev_row_double { 5 } else { 0 };
-            gline = half + line / 2;
-        }
-        let ch = match c {
-            0x20..=0x3F => (c - 0x20 + 32) as usize,   // space .. ?
-            0x40..=0x5F => (c - 0x40) as usize,        // @ A-Z [ \ ] ^ _
-            0x60..=0x7F => ((c - 0x60) as usize) & 31, // lower case shown as upper
-            _ => 32,
-        };
-        let row = (gline + 2).min(GLYPH_HEIGHT - 1);
-        let bits = FONT[ch * GLYPH_HEIGHT + row];
-        if gline < 9 {
-            for (px, pixel) in out.iter_mut().enumerate() {
-                let col = px / 2; // 6 source pixels
-                if (1..=5).contains(&col) {
-                    let bit = 6 - col; // the 6847 font uses bits 5..=1 for its five columns
-                    if bits >> bit & 1 != 0 {
-                        *pixel = fg;
-                    }
-                }
-            }
+        let glyph = &smoothed()[(c - 0x20) as usize];
+        for (px, pixel) in out.iter_mut().enumerate() {
+            let bit = 11 - px;
+            let (a, b) = if st.double {
+                // Double height: each sub-row is stretched over one canvas line.
+                self.row_has_double = true;
+                let sub = if self.prev_row_double { 10 } else { 0 } + line;
+                let on = glyph[sub.min(19)] >> bit & 1 != 0;
+                (on, on)
+            } else {
+                (
+                    glyph[2 * line] >> bit & 1 != 0,
+                    glyph[2 * line + 1] >> bit & 1 != 0,
+                )
+            };
+            *pixel = match (a, b) {
+                (true, true) => fg,
+                (false, false) => bg,
+                _ => blend(fg, bg),
+            };
         }
         out
     }
@@ -184,6 +184,60 @@ impl Default for Teletext {
 
 /// A 2x3 mosaic cell. Code bits: 0 top-left, 1 top-right, 2 mid-left, 3 mid-right, 4 bottom-left,
 /// 6 bottom-right.
+/// The 12 x 20 sub-pixel form of every character 0x20-0x7F, one 12-bit row per `u16` (bit 11 is the
+/// leftmost sub-pixel). Built once from the 5 x 9 bitmaps.
+fn smoothed() -> &'static [[u16; 20]; 96] {
+    static TABLE: OnceLock<[[u16; 20]; 96]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = [[0u16; 20]; 96];
+        for (glyph, out) in GLYPHS.iter().zip(table.iter_mut()) {
+            // The 6 x 10 cell: row 0 and column 0 are blank.
+            let mut cell = [[false; 6]; 10];
+            for (y, row) in glyph.iter().enumerate() {
+                for (x, slot) in cell[y + 1].iter_mut().enumerate().skip(1) {
+                    *slot = row >> (5 - x) & 1 != 0;
+                }
+            }
+            let mut sub = [[false; 12]; 20];
+            for y in 0..10 {
+                for x in 0..6 {
+                    for (dy, dx) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                        sub[2 * y + dy][2 * x + dx] = cell[y][x];
+                    }
+                }
+            }
+            // A 2 x 2 clump with a diagonal gets two extra half-pixels (as the chip does).
+            for y in 0..9 {
+                for x in 0..5 {
+                    let (tl, tr, bl, br) = (
+                        cell[y][x],
+                        cell[y][x + 1],
+                        cell[y + 1][x],
+                        cell[y + 1][x + 1],
+                    );
+                    if !tl && tr && bl && !br {
+                        sub[2 * y + 1][2 * x + 1] = true;
+                        sub[2 * y + 2][2 * x + 2] = true;
+                    } else if tl && !tr && !bl && br {
+                        sub[2 * y + 1][2 * x + 2] = true;
+                        sub[2 * y + 2][2 * x + 1] = true;
+                    }
+                }
+            }
+            for (row, bits) in sub.iter().zip(out.iter_mut()) {
+                *bits = row.iter().fold(0, |acc, &on| acc << 1 | on as u16);
+            }
+        }
+        table
+    })
+}
+
+/// Half way between two colours (what two interlaced fields, one lit and one dark, look like).
+fn blend(a: u32, b: u32) -> u32 {
+    let mix = |shift: u32| ((((a >> shift) & 0xFF) + ((b >> shift) & 0xFF)) / 2) << shift;
+    mix(16) | mix(8) | mix(0) | (a & 0xFF00_0000)
+}
+
 fn mosaic(
     code: u8,
     line: usize,

@@ -113,7 +113,9 @@ struct App {
     texture: Option<egui::TextureHandle>,
     last: Instant,
     owed: f64,
-    held: std::collections::HashMap<egui::Key, u8>,
+    held: std::collections::HashMap<egui::Key, (u8, Option<bool>)>,
+    shift_applied: bool,
+    ctrl_applied: bool,
     audio: Option<AudioOutput>,
     paused: bool,
     message: String,
@@ -128,6 +130,8 @@ impl App {
             last: Instant::now(),
             owed: 0.0,
             held: Default::default(),
+            shift_applied: false,
+            ctrl_applied: false,
             audio,
             paused: false,
             message: String::new(),
@@ -140,50 +144,92 @@ impl App {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
+        use bbc_rs::machine::keyboard as kb;
         let events = ctx.input(|i| i.events.clone());
         let command = ctx.input(|i| i.modifiers.command);
+        // The characters the host produced this frame, in order: symbols are typed by what they
+        // *say* (so `*` and `!` work on any layout), letters and everything else by position.
+        let mut texts: std::collections::VecDeque<char> = events
+            .iter()
+            .filter_map(|e| match e {
+                egui::Event::Text(t) => t.chars().next(),
+                _ => None,
+            })
+            .collect();
         for event in events {
-            if let egui::Event::Key {
+            let egui::Event::Key {
                 key,
                 physical_key,
                 pressed,
                 repeat,
                 ..
             } = event
-            {
-                if repeat {
-                    continue;
-                }
-                let key = physical_key.unwrap_or(key);
-                if pressed && command {
-                    self.shortcut(key);
-                    continue;
-                }
-                if key == egui::Key::F12 || key == egui::Key::Pause {
-                    if pressed {
-                        self.bbc.break_reset();
-                    }
-                    continue;
-                }
-                if pressed && key == egui::Key::F11 {
-                    self.save_snapshot();
-                    continue;
-                }
-                if let Some(code) = keymap::matrix_code(key) {
-                    if pressed {
-                        self.held.insert(key, code);
-                    } else {
-                        self.held.remove(&key);
-                    }
-                    self.bbc.key(code, pressed);
-                }
+            else {
+                continue;
+            };
+            if repeat {
+                continue;
             }
+            let key = physical_key.unwrap_or(key);
+            if pressed && command {
+                self.shortcut(key);
+                continue;
+            }
+            if key == egui::Key::F12 || key == egui::Key::Pause {
+                if pressed {
+                    self.bbc.break_reset();
+                }
+                continue;
+            }
+            if pressed && key == egui::Key::F11 {
+                self.save_snapshot();
+                continue;
+            }
+            if !pressed {
+                if let Some((code, _)) = self.held.remove(&key) {
+                    self.bbc.key(code, false);
+                }
+                continue;
+            }
+            let Some(positional) = keymap::matrix_code(key) else {
+                continue;
+            };
+            let typed = if keymap::produces_text(key) {
+                texts.pop_front()
+            } else {
+                None
+            };
+            let by_char = typed
+                .filter(|c| !c.is_ascii_alphabetic())
+                .and_then(kb::ascii_to_key);
+            let (code, shift) = match by_char {
+                Some((code, shift)) => (code, Some(shift)),
+                None => (positional, None),
+            };
+            if let Some((old, _)) = self.held.insert(key, (code, shift)) {
+                self.bbc.key(old, false);
+            }
+            self.bbc.key(code, true);
         }
-        // Shift and Ctrl are modifiers in egui, not keys.
-        let (shift, ctrl) = ctx.input(|i| (i.modifiers.shift, i.modifiers.ctrl));
-        self.bbc.key(bbc_rs::machine::keyboard::SHIFT, shift);
-        self.bbc
-            .key(bbc_rs::machine::keyboard::CTRL, ctrl && !command);
+        // Shift and Ctrl are modifiers in egui, not keys. A symbol typed by character decides
+        // SHIFT itself; otherwise the host's SHIFT is passed through. Only changes are applied, so
+        // the typist (`--run`) is not overridden.
+        let (host_shift, ctrl) = ctx.input(|i| (i.modifiers.shift, i.modifiers.ctrl));
+        let by_char: Vec<bool> = self.held.values().filter_map(|&(_, s)| s).collect();
+        let shift = if by_char.is_empty() {
+            host_shift
+        } else {
+            by_char.contains(&true)
+        };
+        if shift != self.shift_applied {
+            self.shift_applied = shift;
+            self.bbc.key(kb::SHIFT, shift);
+        }
+        let ctrl = ctrl && !command;
+        if ctrl != self.ctrl_applied {
+            self.ctrl_applied = ctrl;
+            self.bbc.key(kb::CTRL, ctrl);
+        }
     }
 
     fn shortcut(&mut self, key: egui::Key) {

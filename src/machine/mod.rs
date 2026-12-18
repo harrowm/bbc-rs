@@ -2,10 +2,10 @@
 pub mod adc;
 pub mod bbc;
 pub mod crtc6845;
-pub mod font;
 pub mod keyboard;
 pub mod saa5050;
 pub mod sn76489;
+pub mod teletext_font;
 pub mod via6522;
 pub mod video;
 pub mod videoula;
