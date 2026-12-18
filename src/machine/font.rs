@@ -1,4 +1,4 @@
-//! Glyph shapes. Copied from `atom-rs` (the 6847 character generator ROM), and here used to draw the
+//! Glyph shapes. Copied from `atom-rs` (D1 provenance caveat; the 6847 character generator ROM), and here used to draw the
 //! SAA5050 teletext characters, whose own ROM we do not have: so teletext glyphs are 6847-shaped and
 //! lower case shows as upper case. *(verify)* the real glyph shapes are not reproduced.
 //!

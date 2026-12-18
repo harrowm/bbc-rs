@@ -75,4 +75,8 @@ tests/         boot, hardware (hand-assembled programs), software, games, tape, 
 
 ## Licence
 
-GPL-2.0-only (the VIA and 8271 are adapted from `atom-rs`, which is GPL-2.0-only).
+MIT OR Apache-2.0, at your option (`LICENSE-MIT`, `LICENSE-APACHE`).
+
+**Provenance caveat before publishing:** `via6522.rs`, `fdc8271.rs`, `disk.rs`, `font.rs` and `ui/audio.rs` started as
+copies from the owner's `atom-rs`, which is GPL-2.0-only and says parts were adapted from Atomulator. See
+`docs/decisions.md` D1.

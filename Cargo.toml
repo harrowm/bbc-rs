@@ -3,7 +3,7 @@ name = "bbc-rs"
 version = "0.0.1"
 edition = "2024"
 description = "Cycle-accurate BBC Micro Model B emulator in Rust, built on the m6502 CPU crate"
-license = "GPL-2.0-only"
+license = "MIT OR Apache-2.0"
 keywords = ["bbc", "bbc-micro", "emulator", "6502", "retro"]
 categories = ["emulators"]
 # The ROMs and games are not ours: they are never published.

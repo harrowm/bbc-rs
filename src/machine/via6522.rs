@@ -2,7 +2,7 @@
 //! sound chip, the addressable latch, vertical sync and the ADC's end-of-conversion line) and the
 //! *user* VIA at `FE60` (the user port, the printer port and, for software, a spare pair of timers).
 //!
-//! Adapted from the VIA in `atom-rs` (GPL-2.0-only), extended with what the BBC needs: the four
+//! Began as the VIA in `atom-rs` (see docs/decisions.md D1 on licence provenance), extended with what the BBC needs: the four
 //! control lines CA1/CA2/CB1/CB2 with edge detection, handshake outputs, input latching, PB6 pulse
 //! counting for timer 2, and the shift register.
 //!

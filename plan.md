@@ -12,7 +12,7 @@ and Galactic Bomber. Readability over cleverness; every module has a doc comment
   memory, CPU state, audio samples. GUI (eframe/cpal) is an optional feature added last.
 - Model B: 32K RAM, 2 MHz 6502 (`m6502::Nmos`), MOS 1.20, BASIC II, DFS + 8271 FDC.
 - Every CPU bus cycle ticks the rest of the machine (the `m6502::Bus` read/write hooks).
-- Licence GPL-2.0-only (the VIA and 8271 are adapted from `~/atom-rs`, itself GPL-2.0-only).
+- Licence MIT OR Apache-2.0 (see `docs/decisions.md` D1 for the provenance caveat).
 
 ## Architecture
 ```
