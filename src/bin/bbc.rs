@@ -17,6 +17,8 @@ use eframe::egui;
 
 /// The part of the canvas that is the picture: 640 dots wide, 288 lines.
 const CROP_X: usize = 240;
+/// MODE 7 programs hsync 2 characters later (R2=51, not 49), so its picture starts 2 x 16 dots earlier.
+const CROP_X_TELETEXT: usize = 208;
 const CROP_Y: usize = 16;
 const CROP_W: usize = 640;
 const CROP_H: usize = 288;
@@ -252,9 +254,14 @@ impl App {
 
     fn update_texture(&mut self, ctx: &egui::Context) {
         let frame = self.bbc.framebuffer();
+        let crop_x = if self.bbc.bus.video.ula.teletext() {
+            CROP_X_TELETEXT
+        } else {
+            CROP_X
+        };
         let mut pixels = Vec::with_capacity(CROP_W * CROP_H);
         for y in CROP_Y..CROP_Y + CROP_H.min(CANVAS_H - CROP_Y) {
-            for &p in &frame[y * CANVAS_W + CROP_X..y * CANVAS_W + CROP_X + CROP_W] {
+            for &p in &frame[y * CANVAS_W + crop_x..y * CANVAS_W + crop_x + CROP_W] {
                 pixels.push(egui::Color32::from_rgb(
                     (p >> 16) as u8,
                     (p >> 8) as u8,
