@@ -24,7 +24,7 @@
 //! Port A is the slow data bus (keyboard, sound chip). Port B bits 0-2 address the 8-bit addressable
 //! latch and bit 3 is the data written to it: latch 0 = sound write (active low), 3 = keyboard
 //! auto-scan enable, 4-5 = screen wrap size, 6/7 = LEDs. PB4/PB5 are the joystick fire buttons (low
-//! = pressed). CA1 = vsync (inverted, so the VIA sees a falling edge as vsync starts), CA2 = keyboard
+//! = pressed). CA1 = vsync (the falling edge, at the *end* of the pulse, is what the MOS's PCR selects), CA2 = keyboard
 //! interrupt, CB1 = ADC end of conversion.
 
 use m6502::{Bus, Cpu};
@@ -132,7 +132,7 @@ impl BbcBus {
         self.tick_tape();
         if self.video.ula.crtc_fast_clock() || self.cycles & 1 == 0 {
             self.video.tick(&self.ram);
-            self.sysvia.set_ca1(!self.video.vsync_active);
+            self.sysvia.set_ca1(self.video.vsync_active);
         }
         self.sysvia.set_cb1(self.adc.eoc_level);
         self.sysvia.set_ca2(self.keyboard_interrupt());

@@ -180,3 +180,46 @@ fn elite_launches_and_flies() {
     bbc.run_frames(5);
     assert_ne!(bbc.frame_hash(), flying, "the view animates");
 }
+
+/// The mode 4 / mode 5 split: Elite changes mode from a timer started by the vsync interrupt, tuned to
+/// land just below the last text row. If CA1 fires at the start of vsync instead of its end, the
+/// switch is two scanlines early and the bottom of "(C) Acornsoft 1984" is redrawn in mode 5 colours.
+#[test]
+fn elite_split_does_not_corrupt_the_last_text_row() {
+    let Some(mut bbc) = machine_with_disc(&["elite"]) else {
+        return skip("disks/*elite*.ssd");
+    };
+    type_line(&mut bbc, "*EXEC !BOOT\n");
+    assert!(run_until(&mut bbc, 3000, |b| b
+        .screen_contains("SKIP THE MAIN INSTRUCTIONS")));
+    type_line(&mut bbc, "Y");
+    for _ in 0..40 {
+        if graphics(&bbc) {
+            break;
+        }
+        if bbc.screen_contains("SPACE BAR") {
+            type_line(&mut bbc, " ");
+        }
+        bbc.run_frames(150);
+    }
+    assert!(run_until(&mut bbc, 8000, graphics));
+    bbc.run_frames(1200); // the title page with its "(C) Acornsoft 1984" line
+    let frame = bbc.framebuffer();
+    let w = bbc_rs::machine::video::CANVAS_W;
+    let count = |y: usize, colour: u32| (0..w).filter(|&x| frame[y * w + x] == colour).count();
+    // The dashboard starts at the first line (below y=150) that has yellow in it.
+    let dash = (150..300)
+        .find(|&y| count(y, 0xFFFF00) >= 8)
+        .expect("dashboard on screen");
+    for y in dash - 10..dash - 1 {
+        assert_eq!(
+            count(y, 0xFF0000) + count(y, 0x00FF00),
+            0,
+            "mode 5 colours leaked into line {y}"
+        );
+    }
+    assert!(
+        (dash - 10..dash - 1).any(|y| count(y, 0xFFFFFF) > 20),
+        "the text row above the dashboard is still white text"
+    );
+}

@@ -4,7 +4,11 @@ Taken from memory of the Advanced User Guide and checked only by the MOS and the
 
 - Screen size latch bits 4-5: 00 = 20K, 01 = 16K, 10 = 10K, 11 = 8K.
 - Teletext addressing is `0x7C00 | (MA & 0x3FF)` regardless of MA13.
-- CA1 receives the *inverted* vsync (falling edge as vsync starts), and the MOS programs PCR=4.
+- CA1 receives the 6845's vsync directly and the MOS programs PCR=4 (falling edge), so the vsync interrupt
+  fires at the *end* of the vsync pulse (2 lines after it starts for Elite). Start-of-vsync made Elite's
+  mode 4/5 split 2 lines early (text row corrupted). With the end edge the split is right to within about
+  a line: the top border line of the dashboard is drawn white instead of yellow because Elite's palette
+  loop (12 writes, about 1.3 lines) finishes a little late. Cause unknown; the T1 value is Elite's 14622.
 - The CRTC cursor is drawn as a full inverted character cell when any of ULA bits 5-7 is set; the real
   ULA has a width/segment scheme.
 - Interlace (R8 bits 0-1) is approximated: sync-and-video steps RA by 2, but odd/even fields are not
