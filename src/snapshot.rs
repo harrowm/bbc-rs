@@ -7,7 +7,13 @@
 use serde::{Deserialize, Serialize};
 
 use crate::machine::{
-    Bbc, adc::Adc, fdc8271::Fdc8271, keyboard::Keyboard, sn76489::Sn76489, via6522::Via,
+    Bbc,
+    adc::Adc,
+    fdc8271::Fdc8271,
+    keyboard::Keyboard,
+    sn76489::Sn76489,
+    tape::{Acia, Tape},
+    via6522::Via,
     video::VideoRegisters,
 };
 use m6502::Cpu;
@@ -25,6 +31,8 @@ struct State {
     keyboard: Keyboard,
     adc: Adc,
     fdc: Fdc8271,
+    acia: Acia,
+    tape: Tape,
     latch: u8,
     fire: u8,
     cycles: u64,
@@ -48,6 +56,8 @@ impl Bbc {
             keyboard: b.keyboard.clone(),
             adc: b.adc.clone(),
             fdc: b.fdc.clone(),
+            acia: b.acia.clone(),
+            tape: b.tape.clone(),
             latch: b.latch,
             fire: b.fire,
             cycles: b.cycles,
@@ -75,6 +85,8 @@ impl Bbc {
         b.keyboard = state.keyboard;
         b.adc = state.adc;
         b.fdc = state.fdc;
+        b.acia = state.acia;
+        b.tape = state.tape;
         b.latch = state.latch;
         b.fire = state.fire;
         b.cycles = state.cycles;

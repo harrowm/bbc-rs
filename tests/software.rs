@@ -81,8 +81,10 @@ fn adval_reads_the_joystick_channels() {
     let text = bbc.screen_text();
     assert!(!text.contains("32768"), "{text}");
     assert!(
-        text.lines()
-            .any(|l| l.trim().parse::<u32>().is_ok_and(|n| !(1000..=60000).contains(&n))),
+        text.lines().any(|l| l
+            .trim()
+            .parse::<u32>()
+            .is_ok_and(|n| !(1000..=60000).contains(&n))),
         "{text}"
     );
 }

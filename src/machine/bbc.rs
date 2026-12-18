@@ -34,6 +34,7 @@ use super::disk::DiskImage;
 use super::fdc8271::Fdc8271;
 use super::keyboard::{self, Keyboard};
 use super::sn76489::Sn76489;
+use super::tape::{Acia, Tape};
 use super::via6522::Via;
 use super::video::Video;
 
@@ -63,8 +64,8 @@ pub struct BbcBus {
     pub fire: u8,
     /// 2 MHz ticks since power on.
     pub cycles: u64,
-    acia_control: u8,
-    serial_ula: u8,
+    pub acia: Acia,
+    pub tape: Tape,
     /// When `Some`, every SHEILA access is recorded as (cycle, address, value, is_write).
     pub io_trace: Option<Vec<(u64, u16, u8, bool)>>,
 }
@@ -90,8 +91,8 @@ impl BbcBus {
             latch: 0,
             fire: 0,
             cycles: 0,
-            acia_control: 0,
-            serial_ula: 0,
+            acia: Acia::new(),
+            tape: Tape::new(),
             io_trace: None,
         };
         bus.update_system_via_pins();
@@ -128,12 +129,24 @@ impl BbcBus {
         }
         self.adc.tick();
         self.sound.tick();
+        self.tick_tape();
         if self.video.ula.crtc_fast_clock() || self.cycles & 1 == 0 {
             self.video.tick(&self.ram);
             self.sysvia.set_ca1(!self.video.vsync_active);
         }
         self.sysvia.set_cb1(self.adc.eoc_level);
         self.sysvia.set_ca2(self.keyboard_interrupt());
+    }
+
+    fn tick_tape(&mut self) {
+        self.tape.motor = self.acia.motor_on() && self.acia.tape_selected();
+        if !self.tape.is_loaded() {
+            return;
+        }
+        if let Some(byte) = self.tape.tick() {
+            self.acia.receive(byte);
+        }
+        self.acia.set_carrier(self.tape.carrier());
     }
 
     /// Wait for the 1 MHz bus: an odd tick needs one more to line up.
@@ -201,13 +214,7 @@ impl BbcBus {
                     0
                 }
             }
-            0x08..=0x0F => {
-                if addr & 1 == 0 {
-                    0x02 // ACIA status: transmit register empty, nothing received
-                } else {
-                    0
-                }
-            }
+            0x08..=0x0F => self.acia.read(addr),
             0x40..=0x5F => {
                 self.update_system_via_pins();
                 self.sysvia.read(addr)
@@ -228,12 +235,8 @@ impl BbcBus {
                     self.video.crtc.write_register(value);
                 }
             }
-            0x08..=0x0F => {
-                if addr & 1 == 0 {
-                    self.acia_control = value;
-                }
-            }
-            0x10..=0x17 => self.serial_ula = value,
+            0x08..=0x0F => self.acia.write(addr, value),
+            0x10..=0x17 => self.acia.serial_ula = value,
             0x20..=0x2F => {
                 if addr & 1 == 0 {
                     self.video.ula.write_control(value);
@@ -274,7 +277,7 @@ impl BbcBus {
     }
 
     pub fn irq_line(&self) -> bool {
-        self.sysvia.irq() || self.uservia.irq()
+        self.sysvia.irq() || self.uservia.irq() || self.acia.irq()
     }
 }
 
@@ -492,6 +495,12 @@ impl Bbc {
     ) -> Result<(), String> {
         let image = DiskImage::from_bytes(bytes, if double_sided { 2 } else { 1 })?;
         self.bus.fdc.drives[drive & 1] = Some(image);
+        Ok(())
+    }
+
+    /// Put a cassette (`.uef`, optionally gzip-compressed) in the deck, rewound.
+    pub fn insert_tape(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.bus.tape = Tape::from_uef(bytes)?;
         Ok(())
     }
 

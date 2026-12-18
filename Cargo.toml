@@ -13,6 +13,7 @@ exclude = ["roms", "disks", "tapes", "testdata", "scripts", "plan.md", "CLAUDE.m
 m6502 = { version = "0.4", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["use-std"] }
+flate2 = "1.1.11"
 
 [profile.release]
 lto = "fat"

@@ -57,7 +57,13 @@ impl Bbc {
         let flags: String = "NV-BDIZC"
             .chars()
             .enumerate()
-            .map(|(i, c)| if r.p & (0x80 >> i) != 0 { c } else { c.to_ascii_lowercase() })
+            .map(|(i, c)| {
+                if r.p & (0x80 >> i) != 0 {
+                    c
+                } else {
+                    c.to_ascii_lowercase()
+                }
+            })
             .collect();
         format!(
             "PC={:04X} A={:02X} X={:02X} Y={:02X} SP={:02X} P={:02X} [{flags}]",
@@ -155,7 +161,11 @@ mod tests {
         assert_eq!(bbc.run_to_breakpoint(1000), Some(0xC004));
         assert_eq!(bbc.cpu.regs.a, 0x12);
         assert_eq!(bbc.peek(0x10), 0x12);
-        assert_eq!(bbc.run_to_breakpoint(1000), Some(0xC004), "and again after one loop");
+        assert_eq!(
+            bbc.run_to_breakpoint(1000),
+            Some(0xC004),
+            "and again after one loop"
+        );
         assert_eq!(bbc.peek(0x10), 0x13);
     }
 
@@ -187,7 +197,11 @@ mod tests {
         let mut bbc = machine();
         bbc.step();
         assert!(bbc.registers_text().starts_with("PC=C002 A=12"));
-        assert!(bbc.registers_text().contains("[nv-bdIzc]"), "{}", bbc.registers_text());
+        assert!(
+            bbc.registers_text().contains("[nv-bdIzc]"),
+            "{}",
+            bbc.registers_text()
+        );
         bbc.poke(0x20, 0xAB);
         let dump = bbc.hexdump(0x20, 20);
         assert!(dump.starts_with("0020: AB 00"));

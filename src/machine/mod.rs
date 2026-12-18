@@ -10,6 +10,7 @@ pub mod via6522;
 pub mod video;
 pub mod videoula;
 pub use bbc::{Bbc, BbcBus};
+pub mod debug;
 pub mod disk;
 pub mod fdc8271;
-pub mod debug;
+pub mod tape;
