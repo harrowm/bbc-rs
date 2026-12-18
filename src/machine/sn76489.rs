@@ -113,9 +113,11 @@ impl Sn76489 {
             self.sum += self.mix() as f64;
             self.elapsed += 1.0;
             if self.elapsed >= self.ticks_per_sample {
-                if self.samples.len() < MAX_BUFFERED {
-                    self.samples.push((self.sum / self.elapsed) as f32);
+                if self.samples.len() >= MAX_BUFFERED {
+                    // Nobody is listening: keep only the newest half.
+                    self.samples.drain(..MAX_BUFFERED / 2);
                 }
+                self.samples.push((self.sum / self.elapsed) as f32);
                 self.elapsed -= self.ticks_per_sample;
                 self.sum = 0.0;
             }
@@ -253,6 +255,16 @@ mod tests {
             s.tick();
         }
         assert!(s.take_samples().iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn the_buffer_keeps_the_newest_samples() {
+        let mut s = silent_chip();
+        for _ in 0..(MAX_BUFFERED as u64 * 46 + 100_000) {
+            s.tick();
+        }
+        let n = s.take_samples().len();
+        assert!(n <= MAX_BUFFERED && n > MAX_BUFFERED / 2 - 1);
     }
 
     #[test]
