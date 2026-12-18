@@ -25,9 +25,12 @@ Run by `tests/timing.rs` (data from `scripts/fetch_testdata.sh`; jsbeeb and dp11
 | Elite split (our test) | a few us early (no hack any more) |
 
 Next:
-1. Elite's split (~3 us early, then half a line per field with interlace): see verify.md.
-2. Not yet run: via.js "matches beebjit's timing ROM", jsbeeb's `tests/hardware/{crtc-interlace,teletext}`,
-   6845-tests (needs 64tass + Python 2), `dram-refresh`/`pixel-grid`/`screen-address` need our own equivalents.
+1. Elite's split (~3 us early, then half a line per field with interlace): see verify.md. Not to be bodged
+   for Elite; the interleaved canvas below is the principled fix.
+2. Not applicable, checked 2026-12-18: via.js's "matches beebjit's timing ROM" has no such file at the pinned
+   jsbeeb commit; `dram-refresh`, `pixel-grid` and `screen-address` test jsbeeb's own features, not hardware discs.
+3. 6845-tests (builds with 64tass + Python 3, run on both chips in CI): only `r1=255`, `r1=0`, `r6=0` have
+   photographs to compare; the other 16 discs are smoke tests until someone reads their expected screens.
 
 ## CRTC and teletext hardware discs (2026-12-18)
 - `interlace-restarts.ssd`: passes except the "gap 1" rows (see verify.md). `tests/timing.rs::crtc_interlace_restarts_field_lengths`.
