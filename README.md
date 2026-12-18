@@ -64,19 +64,46 @@ assert!(bbc.screen_contains("4"));
 Keys in the window: F1-F10 = f0-f9, F12/Pause = BREAK, End = COPY, Backspace = DELETE; Ctrl/Cmd+O disc,
 +T tape, +P pause, F11 snapshot, Ctrl/Cmd+L load snapshot. Mapping is by physical key position.
 
+## Testing
+
+Everything runs headlessly. `cargo test --release` runs about 230 tests; those that need ROMs, games or the
+public test discs print `SKIPPED` and pass unless `REQUIRE_TEST_DATA=1` is set.
+
+```sh
+./scripts/fetch_testdata.sh        # public timing discs into testdata/ext/ (git-ignored, GPL, not redistributed)
+REQUIRE_TEST_DATA=1 cargo test --release
+```
+
+Against other people's tests (all in `tests/timing.rs` and `tests/teletext.rs`):
+
+| Suite | Result |
+|-------|--------|
+| Tom Seddon 6502 timing (81 cases, validated on hardware by its author) | all pass |
+| dp111 `6502timing`, `6502timing1M` | pass |
+| scarybeasts VIA tests (22, labelled real BBC), parsed out of jsbeeb's `via.js` | all pass |
+| Talbot-Watkins `TestTimings` against jsbeeb's expected output | 26 of 26 rows (agreement with jsbeeb, not proof about hardware) |
+| `RmwX`, `bcdtest` | match jsbeeb |
+| jsbeeb teletext hardware disc, T1-T4, against real Master 128 captures | all data rows match |
+| jsbeeb CRTC interlace-restarts disc | 13 of 16 rows; the three "gap 1" rows differ from jsbeeb and beebjit (no hardware result exists) |
+| `Irq-Timing` | within 15% of jsbeeb's README figure, but about 12% slow; cause unknown |
+
+Our own tests: hand-assembled 6502 programs for each chip, MOS boot, BASIC, disc save/load, tape, and the three
+games (waiting for on-screen text, then checking the picture). Known deviations are in `docs/verify.md`;
+open work is in `docs/todo.md`.
+
 ## Layout
 
 ```
 src/machine/   bbc (bus + Bbc), via6522, crtc6845, videoula, video, saa5050, sn76489, fdc8271, disk,
                tape (ACIA + UEF), adc, keyboard, debug
 src/snapshot.rs, src/ui/ (window), src/bin/bbc.rs
-tests/         boot, hardware (hand-assembled programs), software, games, tape, api
+tests/         boot, hardware (hand-assembled programs), software, games, tape, api, timing, teletext
 ```
 
 ## Licence
 
 MIT OR Apache-2.0, at your option (`LICENSE-MIT`, `LICENSE-APACHE`).
 
-**Provenance caveat before publishing:** `via6522.rs`, `fdc8271.rs`, `disk.rs` and `ui/audio.rs` started as
+**Provenance caveat before making this public:** `via6522.rs`, `fdc8271.rs`, `disk.rs` and `ui/audio.rs` started as
 copies from the owner's `atom-rs`, which is GPL-2.0-only and says parts were adapted from Atomulator. See
 `docs/decisions.md` D1.
