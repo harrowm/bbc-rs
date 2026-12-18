@@ -269,7 +269,11 @@ impl Crtc {
                 return;
             }
             self.vcount += 1;
-            self.row_start = self.row_start.wrapping_add(self.regs[1] as u16);
+            // The next row's start address is taken when the horizontal counter reaches R1. If R1 > R0 it
+            // never does, so the address is not advanced and the first row repeats (6845-tests r1=255).
+            if self.regs[1] <= self.regs[0] {
+                self.row_start = self.row_start.wrapping_add(self.regs[1] as u16);
+            }
             self.after_row_change(r6, r7);
         } else {
             // Interlace sync and video (R8 bits 0-1 = 11) steps the raster address by two.
@@ -615,6 +619,28 @@ mod tests {
         }
         assert_eq!(lines, 625 * 2);
         assert_eq!(half_starts, 2, "every second vsync is half a line late");
+    }
+
+    #[test]
+    fn row_address_does_not_advance_when_r1_exceeds_r0() {
+        let mut c = mode4();
+        c.write_select(1);
+        c.write_register(255); // never reached by a counter that wraps at R0 = 63
+        let mut frames = 0;
+        let mut starts = std::collections::BTreeSet::new();
+        for _ in 0..(64 * 312 * 3) {
+            c.tick();
+            if frames >= 1 && c.new_line && c.ra() == 0 {
+                starts.insert(c.row_start);
+            }
+            if c.new_frame {
+                frames += 1;
+                if frames == 3 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(starts.len(), 1, "every row starts at {starts:?}");
     }
 
     #[test]
