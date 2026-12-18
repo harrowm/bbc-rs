@@ -30,8 +30,10 @@ Taken from memory of the Advanced User Guide and checked only by the MOS and the
   T1C-L (as well as a write) cannot clear a T1 flag set in the immediately preceding clock, and the CPU
   takes an interrupt that was asserted at any point in its polling cycle even if a write in that same cycle
   then clears the flag (the dummy write of a DEC on a timer register).
-- **Open:** Irq-Timing: we get ~1200 where jsbeeb's README says "a real Beeb gives 1068, 1066, 1072 ish"
-  (about 18 us too much per interrupt, cause unknown).
+- **Fixed 2026-12-18:** Irq-Timing now gives 1069-1070 (a real Beeb: "1068, 1066, 1072 ish"; jsbeeb 1069-1070). It was
+  1200 because of three modelling errors found by tracing the MOS IRQ handler against jsbeeb used as a reference tool:
+  ACIA DCD was set whenever there was no carrier (really: a remembered blip after 0.174 s of tone), TDRE was not
+  inhibited with RS423 selected and nothing connected (CTS high), and a 12-bit ADC conversion took 40 ms (10 ms).
 - The CRTC cursor is drawn as a full inverted character cell when any of ULA bits 5-7 is set; the real
   ULA has a width/segment scheme.
 - Interlace (R8 bits 0-1) is approximated: sync-and-video steps RA by 2, but odd/even fields are not

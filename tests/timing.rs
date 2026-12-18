@@ -24,7 +24,13 @@ fn seddon_6502_timing_tests_all_pass() {
     };
     type_line(&mut bbc, "*EXEC !BOOT\n");
     assert!(
-        run_until(&mut bbc, 3000, |b| b.screen_contains("Total:")),
+        run_until(&mut bbc, 3000, |b| {
+            // The number follows the word a moment later, so wait for it.
+            b.screen_text()
+                .split("Total:")
+                .nth(1)
+                .is_some_and(|rest| rest.trim_start().starts_with(|c: char| c.is_ascii_digit()))
+        }),
         "the test program finished:\n{}",
         bbc.screen_text()
     );
@@ -79,12 +85,13 @@ fn talbot_watkins_test_timings_matches_jsbeeb() {
     );
 }
 
-/// The IRQ timing test: how long a fixed loop takes while a 418 us timer interrupt fires. A real BBC
-/// gives about 1068 (jsbeeb's README, citing a Stardot forum thread; the MOS and DFS used are not stated). We are slower, about 1200 (each interrupt costs
-/// us roughly 18 us too much; cause not found, see docs/verify.md). This only guards against it
-/// getting worse.
+/// The IRQ timing test: how many 418 us timer interrupts the MOS takes while a fixed loop runs. A real BBC
+/// gives about 1068, 1066, 1072 (the disc's README, from a Stardot forum thread; jsbeeb gives 1069-1070).
+/// We give 1069-1070 as well. It was 1200 until two ACIA status bugs (DCD set with no carrier, TDRE not
+/// inhibited with RS423 selected and nothing connected) and the 12-bit ADC time (40 ms, really 10 ms) were
+/// fixed; each changed how many times the MOS interrupt handler took its serial and ADC paths.
 #[test]
-fn irq_timing_is_within_15_percent_of_a_real_bbc() {
+fn irq_timing_matches_a_real_bbc() {
     let Some(mut bbc) = boot("Irq-Timing.ssd") else {
         return skip("testdata/ext/Irq-Timing.ssd (scripts/fetch_testdata.sh)");
     };
@@ -101,7 +108,7 @@ fn irq_timing_is_within_15_percent_of_a_real_bbc() {
         })
         .expect("a timing result on screen");
     assert!(
-        (1068.0 * 0.85..=1068.0 * 1.15).contains(&last),
+        (1060.0..=1078.0).contains(&last),
         "loop took {last} (real BBC: about 1068)"
     );
 }

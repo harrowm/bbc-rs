@@ -21,12 +21,11 @@ Run by `tests/timing.rs` (data from `scripts/fetch_testdata.sh`; jsbeeb and dp11
 | RmwX, bcdtest | pass |
 | scarybeasts VIA tests (22, real-BBC values) | pass (22 of 22) |
 | TestTimings (jsbeeb's own expectations) | pass (26 of 26 rows) |
-| Irq-Timing | ~1200 against ~1068 (README only; cause unknown) |
+| Irq-Timing | 1069-1070 against ~1068: passes |
 | Elite split (our test) | a few us early (no hack any more) |
 
 Next:
-1. Irq-Timing (~18 us per interrupt too slow) and Elite's split (~3 us early): re-measure and look for a
-   shared cause (bus stretching phase, interrupt entry, video/CPU phase).
+1. Elite's split (~3 us early, then half a line per field with interlace): see verify.md.
 2. Not yet run: via.js "matches beebjit's timing ROM", jsbeeb's `tests/hardware/{crtc-interlace,teletext}`,
    6845-tests (needs 64tass + Python 2), `dram-refresh`/`pixel-grid`/`screen-address` need our own equivalents.
 

@@ -9,8 +9,17 @@
 //!
 //! * Serial ULA `FE10` (write only): bit 7 motor on, bit 6 selects RS423 (1) or cassette (0); bits
 //!   0-5 are the transmit and receive baud rates (the MOS writes `64` at reset: RS423, motor off).
-//! * ACIA `FE08` status/control, `FE09` data. Status: bit 0 receive data full, bit 1 transmit empty,
-//!   bit 2 /DCD (set when there is *no* carrier), bit 4 framing error, bit 5 overrun, bit 7 IRQ.
+//! * ACIA `FE08` status/control, `FE09` data. Status: bit 0 receive data full, bit 1 transmit empty
+//!   (inhibited by bit 3, CTS high, which is the case with RS423 selected and nothing connected),
+//!   bit 2 DCD (see below), bit 4 framing error, bit 5 overrun, bit 7 IRQ.
+//!
+//! DCD: the tape's data separator raises it only once carrier tone has persisted for about 0.174 s
+//! (the service manual says 0.1-0.4 s), then drops it again about 210 us later even though the tone
+//! continues. The 6850 remembers the rise (status bit 2, and an interrupt if receive interrupts are
+//! enabled) until the data register is read. With RS423 selected, or with no tape, DCD stays low.
+//! (jsbeeb's README describes both numbers as measured on real hardware.) With nothing playing the
+//! bit is therefore clear: the previous model (bit set when there is no carrier) made the MOS take its
+//! carrier-detect path in every interrupt, which cost the 18 us per interrupt that `Irq-Timing` showed.
 //!
 //! UEF chunks understood: `0100`/`0104` data, `0110` carrier, `0111` carrier with dummy byte,
 //! `0112` and `0116` gaps. Others are skipped. Files may be gzip compressed.
@@ -25,6 +34,10 @@ pub const TICKS_PER_BYTE: u64 = 2_000_000 * 10 / 1200;
 const TICKS_PER_CYCLE: u64 = 2_000_000 / 2400;
 /// Silence before the first chunk: a quarter of a second.
 const LEAD_IN_TICKS: u64 = 500_000;
+/// Carrier tone must last this long (0.174 s, measured on a model B) before DCD rises, and the rise lasts
+/// this long (210 us).
+const DCD_DELAY_TICKS: u64 = 348_000;
+const DCD_BLIP_TICKS: u64 = 420;
 /// Spin-up time after the motor is switched on: 2 ms.
 const SPIN_UP_TICKS: u64 = 4_000;
 
@@ -205,10 +218,12 @@ pub struct Acia {
     rx_data: u8,
     rx_full: bool,
     overrun: bool,
-    /// /DCD input: true when there is no carrier.
-    dcd_high: bool,
-    dcd_irq: bool,
-    status_read_since_dcd: bool,
+    /// Consecutive 2 MHz ticks of carrier tone seen.
+    carrier_ticks: u64,
+    /// The DCD line level (high for a moment once the tone has persisted).
+    dcd_line: bool,
+    /// The remembered rise of DCD: status bit 2, cleared by reading the data register.
+    dcd_flag: bool,
     /// The serial ULA control register.
     pub serial_ula: u8,
 }
@@ -226,9 +241,9 @@ impl Acia {
             rx_data: 0,
             rx_full: false,
             overrun: false,
-            dcd_high: true,
-            dcd_irq: false,
-            status_read_since_dcd: false,
+            carrier_ticks: 0,
+            dcd_line: false,
+            dcd_flag: false,
             serial_ula: 0,
         }
     }
@@ -247,17 +262,18 @@ impl Acia {
     }
 
     pub fn irq(&self) -> bool {
-        self.rx_irq_enabled() && (self.rx_full || self.overrun || self.dcd_irq)
+        self.rx_irq_enabled() && (self.rx_full || self.overrun || self.dcd_flag)
     }
 
-    /// The tape deck tells the ACIA whether it sees carrier.
+    /// The tape deck tells the ACIA, every 2 MHz tick, whether there is carrier tone.
     pub fn set_carrier(&mut self, carrier: bool) {
-        let high = !carrier;
-        if high && !self.dcd_high {
-            self.dcd_irq = true;
-            self.status_read_since_dcd = false;
+        self.carrier_ticks = if carrier { self.carrier_ticks + 1 } else { 0 };
+        let level = self.tape_selected()
+            && (DCD_DELAY_TICKS..DCD_DELAY_TICKS + DCD_BLIP_TICKS).contains(&self.carrier_ticks);
+        if level && !self.dcd_line {
+            self.dcd_flag = true;
         }
-        self.dcd_high = high;
+        self.dcd_line = level;
     }
 
     /// A byte arrives from the tape.
@@ -279,7 +295,7 @@ impl Acia {
             if self.rx_full {
                 s |= 0x01;
             }
-            if self.dcd_high {
+            if self.dcd_flag {
                 s |= 0x04;
             }
             if self.overrun {
@@ -288,15 +304,20 @@ impl Acia {
             if self.irq() {
                 s |= 0x80;
             }
-            self.status_read_since_dcd = true;
+            // With RS423 selected and nothing plugged in, CTS (bit 3) is high, which inhibits TDRE
+            // (the MC6850 datasheet; jsbeeb does the same). The MOS uses this to drain its output
+            // buffer without waiting; with TDRE reading 1 its interrupt handler took a transmit path
+            // on every interrupt.
+            if !self.tape_selected() {
+                s |= 0x08;
+                s &= !0x02;
+            }
             s
         } else {
             let v = self.rx_data;
             self.rx_full = false;
             self.overrun = false;
-            if self.status_read_since_dcd {
-                self.dcd_irq = false;
-            }
+            self.dcd_flag = false;
             v
         }
     }
@@ -307,7 +328,7 @@ impl Acia {
             if value & 3 == 3 {
                 self.rx_full = false;
                 self.overrun = false;
-                self.dcd_irq = false;
+                self.dcd_flag = false;
             }
         }
         // Writes to the data register (transmit) go nowhere: we have no recording deck.
@@ -421,12 +442,10 @@ mod tests {
         let mut a = Acia::new();
         assert_eq!(
             a.read(0) & 0x07,
-            0x06,
-            "TDRE and no carrier, nothing received"
+            0x02,
+            "TDRE only: nothing received, no carrier detected"
         );
         a.write(0, 0x16); // 8N1, divide 64, no interrupts
-        a.set_carrier(true);
-        assert_eq!(a.read(0) & 0x04, 0);
         a.receive(0x55);
         assert_eq!(a.read(0) & 1, 1);
         assert_eq!(a.read(1), 0x55);
@@ -460,16 +479,47 @@ mod tests {
     }
 
     #[test]
-    fn losing_carrier_interrupts_until_status_and_data_are_read() {
+    fn dcd_rises_after_a_sustained_carrier_and_is_cleared_by_reading_data() {
         let mut a = Acia::new();
-        a.write(0, 0x96);
+        a.write(0, 0x96); // receive interrupts on
+        for _ in 0..DCD_DELAY_TICKS - 1 {
+            a.set_carrier(true);
+        }
+        assert!(!a.irq() && a.read(0) & 0x04 == 0, "not yet");
         a.set_carrier(true);
-        assert!(!a.irq());
-        a.set_carrier(false);
         assert!(a.irq());
+        assert_eq!(a.read(0) & 0x84, 0x84, "DCD and IRQ");
+        for _ in 0..DCD_BLIP_TICKS + 5 {
+            a.set_carrier(true);
+        }
+        assert!(a.irq(), "the flag is remembered after the line drops");
         a.read(0);
+        assert!(a.irq(), "reading the status does not clear it");
         a.read(1);
+        assert!(!a.irq() && a.read(0) & 0x04 == 0);
+    }
+
+    #[test]
+    fn dcd_never_rises_with_rs423_selected() {
+        let mut a = Acia::new();
+        a.serial_ula = 0x40; // RS423
+        a.write(0, 0x96);
+        for _ in 0..DCD_DELAY_TICKS + 10 {
+            a.set_carrier(true);
+        }
         assert!(!a.irq());
+    }
+
+    #[test]
+    fn rs423_with_nothing_connected_reads_cts_high_and_tdre_low() {
+        let mut a = Acia::new();
+        assert_eq!(a.read(0) & 0x0A, 0x02, "cassette: clear to send, TDRE set");
+        a.serial_ula = 0x64; // RS423
+        assert_eq!(
+            a.read(0) & 0x0A,
+            0x08,
+            "RS423, nothing connected: CTS high, TDRE inhibited"
+        );
     }
 
     #[test]

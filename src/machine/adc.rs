@@ -1,14 +1,14 @@
 //! The uPD7002 analogue to digital converter at `FEC0`: four channels for joysticks and paddles.
 //!
 //! Writing `FEC0` starts a conversion of the channel in bits 0-1 (bit 3 selects 8-bit rather than
-//! 12-bit, taking about 4 ms or 40 ms). The end-of-conversion line goes to CB1 of the system VIA.
+//! 12-bit, taking about 4 ms or 10 ms). The end-of-conversion line goes to CB1 of the system VIA.
 //! Reading `FEC0` gives the status (bit 7 busy, bit 6 complete), `FEC1` the high byte and `FEC2` the low byte of the result.
 //! Joystick positions are set from outside (default centre). Values are 16-bit, 0x8000 = centre.
 
 use serde::{Deserialize, Serialize};
 
 const TICKS_8BIT: u32 = 8_000; // 4 ms at 2 MHz
-const TICKS_12BIT: u32 = 80_000;
+const TICKS_12BIT: u32 = 20_000; // 10 ms at 2 MHz
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Adc {
@@ -106,10 +106,10 @@ mod tests {
     }
 
     #[test]
-    fn twelve_bit_conversions_are_ten_times_slower() {
+    fn twelve_bit_conversions_take_ten_milliseconds() {
         let mut a = Adc::new();
         a.write(0, 8 | 1);
-        for _ in 0..79_999 {
+        for _ in 0..19_999 {
             a.tick();
         }
         assert!(a.is_busy());
