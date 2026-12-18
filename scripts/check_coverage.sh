@@ -3,7 +3,8 @@
 # Usage: scripts/check_coverage.sh  (needs cargo-llvm-cov)
 set -e
 cd "$(dirname "$0")/.."
-cargo llvm-cov --release --no-default-features --summary-only --json --output-path target/cov.json
+# Only the fast tests: instrumenting the ROM-driven game tests makes them very slow.
+cargo llvm-cov --release --no-default-features --lib --test hardware --test api --summary-only --json --output-path target/cov.json
 python3 - <<'PY'
 import json, sys
 data = json.load(open("target/cov.json"))["data"][0]["files"]

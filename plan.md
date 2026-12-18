@@ -1,5 +1,9 @@
 # BBC Micro Emulator in Rust: Plan
 
+> **Status (2026-12-18): M0-M10 are done.** Elite (loads, launches, flies, split screen), Bomber Scramble and
+> Galactic Firebird run from the supplied `.ssd` images; tape loading from `.uef` works; the window, snapshots and
+> debugger exist. Open items are in `docs/verify.md` (facts to check against hardware) and `docs/todo.md`.
+
 Headless-first, cycle-accurate BBC Micro Model B on the `m6502` crate. Must run Elite, Galactic Firebird
 and Galactic Bomber. Readability over cleverness; every module has a doc comment naming the hardware it models.
 

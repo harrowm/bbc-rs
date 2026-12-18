@@ -1,0 +1,15 @@
+# Per-module minimum line coverage from the fast tests (unit, hardware, api). Floors only go up.
+src/machine/adc.rs 94
+src/machine/bbc.rs 91
+src/machine/crtc6845.rs 97
+src/machine/debug.rs 98
+src/machine/disk.rs 97
+src/machine/fdc8271.rs 97
+src/machine/keyboard.rs 85
+src/machine/saa5050.rs 93
+src/machine/sn76489.rs 94
+src/machine/tape.rs 97
+src/machine/via6522.rs 96
+src/machine/video.rs 96
+src/machine/videoula.rs 95
+src/snapshot.rs 97
