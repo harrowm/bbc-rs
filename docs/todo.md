@@ -20,14 +20,12 @@ Run by `tests/timing.rs` (data from `scripts/fetch_testdata.sh`; jsbeeb and dp11
 | dp111 6502timing, 6502timing1M | pass |
 | RmwX, bcdtest | pass |
 | scarybeasts VIA tests (22, real-BBC values) | pass (22 of 22) |
-| TestTimings (jsbeeb's own expectations) | 20 of 26 rows; rows 0, 1, 9, 10, 13, 14 differ (conflict with VIA test I2) |
+| TestTimings (jsbeeb's own expectations) | pass (26 of 26 rows) |
 | Irq-Timing | ~1200 against ~1068 (README only; cause unknown) |
 | Elite split (our test) | a few us early (no hack any more) |
 
 Next:
 1. Irq-Timing (~18 us per interrupt too slow) and Elite's split (~3 us early): re-measure and look for a
    shared cause (bus stretching phase, interrupt entry, video/CPU phase).
-2. The six TestTimings rows: find whether jsbeeb or we are wrong with a hardware test of the same
-   situation (a read or write of the T1 counter in the clock the flag sets).
-3. Not yet run: via.js "matches beebjit's timing ROM", jsbeeb's `tests/hardware/{crtc-interlace,teletext}`,
+2. Not yet run: via.js "matches beebjit's timing ROM", jsbeeb's `tests/hardware/{crtc-interlace,teletext}`,
    6845-tests (needs 64tass + Python 2), `dram-refresh`/`pixel-grid`/`screen-address` need our own equivalents.

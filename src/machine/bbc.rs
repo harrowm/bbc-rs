@@ -57,6 +57,11 @@ pub struct BbcBus {
     pub adc: Adc,
     pub fdc: Fdc8271,
     nmi_edge: bool,
+    /// The IRQ line as it stood in the most recent bus cycle before that cycle's access took effect. The
+    /// 6502 polls during the cycle before an instruction's last, and an interrupt asserted at any point in
+    /// it is taken, even if a write in that very cycle then clears the flag (the dummy write of a DEC on a
+    /// timer register, say): see jsbeeb's TestTimings rows 0 and 1.
+    irq_seen: bool,
     fdc_nmi_was: bool,
     /// The addressable latch (IC32), bit n = output n.
     pub latch: u8,
@@ -87,6 +92,7 @@ impl BbcBus {
             adc: Adc::new(),
             fdc: Fdc8271::new(),
             nmi_edge: false,
+            irq_seen: false,
             fdc_nmi_was: false,
             latch: 0,
             fire: 0,
@@ -299,6 +305,7 @@ impl Bus for BbcBus {
                 self.sync_1mhz();
             }
             self.tick();
+            self.irq_seen = self.irq_line();
             let v = if addr >= 0xFE00 {
                 self.sheila_read(addr)
             } else {
@@ -313,6 +320,7 @@ impl Bus for BbcBus {
             v
         } else {
             self.tick();
+            self.irq_seen = self.irq_line();
             self.peek(addr)
         }
     }
@@ -324,6 +332,7 @@ impl Bus for BbcBus {
                 self.sync_1mhz();
             }
             self.tick();
+            self.irq_seen = self.irq_line();
             if addr >= 0xFE00 {
                 self.sheila_write(addr, value);
             }
@@ -335,6 +344,7 @@ impl Bus for BbcBus {
             }
         } else {
             self.tick();
+            self.irq_seen = self.irq_line();
             if addr < 0x8000 {
                 self.ram[addr as usize] = value;
             }
@@ -342,7 +352,7 @@ impl Bus for BbcBus {
     }
 
     fn irq_asserted(&mut self) -> bool {
-        self.irq_line()
+        self.irq_seen || self.irq_line()
     }
 
     fn take_nmi_edge(&mut self) -> bool {

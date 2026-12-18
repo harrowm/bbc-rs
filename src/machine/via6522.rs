@@ -73,8 +73,9 @@ pub struct Via {
     /// The IRQ output is registered: it follows an interrupt flag a clock after the flag sets, but drops
     /// as soon as the flag is cleared.
     irq_q: bool,
-    /// The T1 flag was set on this very clock: a write to T1C-H, T1L-H or IFR cannot clear it (a read
-    /// can). Seen in the scarybeasts VIA tests (I2).
+    /// The T1 flag was set on this very clock: a register access in the same clock (a write to T1C-H, T1L-H
+    /// or IFR, or a read of T1C-L) cannot clear it. Needed by the scarybeasts VIA test I2 and by
+    /// jsbeeb's TestTimings.
     t1_justhit: bool,
     t2_hold: bool,
     pb6_was_high: bool,
@@ -394,7 +395,9 @@ impl Via {
             0x2 => self.direction_b,
             0x3 => self.direction_a,
             0x4 => {
-                self.flags &= !irq::TIMER1;
+                if !self.t1_justhit {
+                    self.flags &= !irq::TIMER1;
+                }
                 self.t1_counter as u8
             }
             0x5 => (self.t1_counter >> 8) as u8,

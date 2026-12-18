@@ -20,16 +20,18 @@ Taken from memory of the Advanced User Guide and checked only by the MOS and the
   22 VIA tests (BASIC programs whose real-BBC results are stated in jsbeeb's `via.js`); all pass. What they
   fixed: after a T1C-H/T2C-H write the counter holds one clock; the T1 flag sets N+2 clocks after the
   write; the IRQ output reaches the CPU a clock after the flag but drops at once when it is cleared; a
-  write in the same clock the flag sets cannot clear it (a read can); switching ACR to one-shot in
+  access in the same clock the flag sets cannot clear it; switching ACR to one-shot in
   that clock makes that timeout the one shot; T1 reloads from its latch on every underflow even in
   one-shot mode; a change to T2's pulse-counting bit takes effect a clock late; PB6 as the T2 pulse
   counter sees it is our own output when DDRB makes it one; ADC status bit 6 means "conversion
   complete"; only the CRTC, ACIA, serial ULA, STATID, VIAs, ADC and FRED/JIM are 1 MHz devices.
-- **Known disagreements:** jsbeeb's TestTimings expectations (its own regression data; not shown to be
-  hardware captures): six of 26 rows differ (0, 1, 9, 10, 13, 14), all where the flag lands beside an
-  access that clears it; they conflict with the hardware test I2, so I2 wins. Irq-Timing: we get ~1200
-  where jsbeeb's README says "a real Beeb gives 1068, 1066, 1072 ish" (about 18 us too much per interrupt,
-  cause unknown).
+- jsbeeb's **TestTimings** (its own regression data; not shown to be hardware captures) now matches in all
+  26 rows, together with all 22 hardware-labelled VIA tests. Two more rules were needed for that: a read of
+  T1C-L (as well as a write) cannot clear a T1 flag set in the immediately preceding clock, and the CPU
+  takes an interrupt that was asserted at any point in its polling cycle even if a write in that same cycle
+  then clears the flag (the dummy write of a DEC on a timer register).
+- **Open:** Irq-Timing: we get ~1200 where jsbeeb's README says "a real Beeb gives 1068, 1066, 1072 ish"
+  (about 18 us too much per interrupt, cause unknown).
 - The CRTC cursor is drawn as a full inverted character cell when any of ULA bits 5-7 is set; the real
   ULA has a width/segment scheme.
 - Interlace (R8 bits 0-1) is approximated: sync-and-video steps RA by 2, but odd/even fields are not
