@@ -340,6 +340,7 @@ struct Stroke {
 pub struct Bbc {
     pub cpu: Cpu,
     pub bus: BbcBus,
+    pub debug: super::debug::Debugger,
     typing: std::collections::VecDeque<Stroke>,
     /// Frames the current stroke has been held / released.
     hold_frames: u32,
@@ -363,6 +364,7 @@ impl Bbc {
         let mut bbc = Bbc {
             cpu: Cpu::new(),
             bus: BbcBus::new(os),
+            debug: Default::default(),
             typing: Default::default(),
             hold_frames: 0,
             state: TypistState::Idle,
