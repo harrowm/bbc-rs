@@ -1036,7 +1036,7 @@ mod tests {
         assert_eq!(DATA_OFFSET, 25 * 64);
         // The last sector ends (before gap 4's 30 bytes) inside the 3125 byte track.
         assert_eq!(REVOLUTION, 3125 * 64);
-        assert!(FIRST_ID + 9 * SLOT + 283 * 64 + 30 * 64 == REVOLUTION);
+        const { assert!(FIRST_ID + 9 * SLOT + 283 * 64 + 30 * 64 == REVOLUTION) };
     }
 
     #[test]
