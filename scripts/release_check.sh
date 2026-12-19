@@ -39,13 +39,10 @@ fi
 
 echo "== package contents"
 files=$(cargo package --list --allow-dirty 2>/dev/null)
-for banned in roms/ disks/ tapes/ testdata/ third_party/ .snap .ssd .dsd .uef .rom; do
-    if echo "$files" | grep -q "$banned"; then
-        echo "the package would contain $banned" >&2
-        echo "$files" | grep "$banned" >&2
-        exit 1
-    fi
-done
+if echo "$files" | grep -E '^(roms|disks|tapes|testdata|third_party)/|\.(snap|ssd|dsd|uef|rom)$'; then
+    echo "the package would contain files that must not be published" >&2
+    exit 1
+fi
 echo "$files" | grep -q '^LICENSE-MIT$' && echo "$files" | grep -q '^LICENSE-APACHE$'
 cargo publish --dry-run --allow-dirty
 
