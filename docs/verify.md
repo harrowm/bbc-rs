@@ -15,6 +15,12 @@ Taken from memory of the Advanced User Guide and checked only by the MOS and the
   blanking after viewport line 231: the right border pixels of line 231 and the last few characters of
   separator line 232 are drawn in mode 5 colours. Needing exactly >= 6 ticks of extra latency to look
   right (and 0 ticks being qualitatively wrong) says a real latency is still missing somewhere; not found.
+  Searched 2026-12-19 for a hardware reference and found none for a Model B. The Stardot-derived notes in the
+  LLM-compiled "llm-beeb-wiki" (field-timing, beeb-port-kit-hardware-facts, emulators; check against their
+  primary sources) say palette, `&FE20` and R8 writes also land *early* on a real Master: about one MODE 2 pixel by
+  one owner's eye, a whole character by the jsbeeb maintainer's Master (jsbeeb #1868), and the entry is marked
+  unresolved. Those are Master measurements by eye on a CRT, not cycle counts. So the edge Elite depends on is
+  not pinned down even for jsbeeb; do not tune ours until a measured Model B (or cycle-exact Master) result exists.
 - **VIA timing** is checked against hardware-derived tests: Tom Seddon's 6502 timing tests (81 cases) and
   dp111's 6502timing / 6502timing1M (both validated on hardware per their READMEs), and scarybeasts'
   22 VIA tests (BASIC programs whose real-BBC results are stated in jsbeeb's `via.js`); all pass. What they
