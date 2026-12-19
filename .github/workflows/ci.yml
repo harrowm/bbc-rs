@@ -27,3 +27,33 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev
       - run: cargo clippy --all-targets -- -D warnings
+  # Every push builds the real binary on each OS and checks it starts, and checks what would be published.
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev
+      - run: cargo build --release --bin bbc
+      - run: cargo test --release --test cli
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev
+      - name: Nothing we may not publish is in the package
+        run: |
+          files=$(cargo package --list)
+          echo "$files"
+          for banned in roms/ disks/ tapes/ testdata/ third_party/ .snap .ssd .dsd .uef .rom; do
+            if echo "$files" | grep -q "$banned"; then echo "the package would contain $banned"; exit 1; fi
+          done
+      - run: cargo publish --dry-run

@@ -1,0 +1,70 @@
+name: Release
+# Push a tag such as v0.1.0. This checks the tag against Cargo.toml, runs the tests, builds the binary for
+# each OS, smoke-tests it, and attaches the binaries to a GitHub release. It does not publish to crates.io:
+# that stays a deliberate manual `cargo publish` after the release looks right.
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with: { components: "rustfmt, clippy" }
+      - uses: Swatinem/rust-cache@v2
+      - name: Tag matches Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [ "${GITHUB_REF_NAME}" = "v${version}" ] || { echo "tag ${GITHUB_REF_NAME} is not v${version}"; exit 1; }
+      - run: sudo apt-get update && sudo apt-get install -y 64tass libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --all-targets --no-default-features -- -D warnings
+      - run: ./scripts/fetch_testdata.sh
+      - run: make -C third_party/6845-tests ssds
+      - run: cargo test --release
+      - run: cargo publish --dry-run
+  binaries:
+    needs: verify
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, name: linux-x86_64, exe: bbc }
+          - { os: macos-latest, name: macos-arm64, exe: bbc }
+          - { os: windows-latest, name: windows-x86_64, exe: bbc.exe }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev
+      - run: cargo build --release --bin bbc
+      - run: cargo test --release --test cli
+      - name: Package
+        shell: bash
+        run: |
+          d="bbc-rs-${GITHUB_REF_NAME}-${{ matrix.name }}"
+          mkdir "$d"
+          cp "target/release/${{ matrix.exe }}" LICENSE-MIT LICENSE-APACHE README.md "$d/"
+          if [ "${{ runner.os }}" = "Windows" ]; then 7z a "$d.zip" "$d"; else tar czf "$d.tar.gz" "$d"; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            bbc-rs-*.tar.gz
+            bbc-rs-*.zip
+  release:
+    needs: binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with: { path: dist, merge-multiple: true }
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "bbc-rs $GITHUB_REF_NAME" --generate-notes

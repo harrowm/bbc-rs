@@ -7,7 +7,9 @@ license = "MIT OR Apache-2.0"
 keywords = ["bbc", "bbc-micro", "emulator", "6502", "retro"]
 categories = ["emulators"]
 # The ROMs and games are not ours: they are never published.
-exclude = ["roms", "disks", "tapes", "testdata", "scripts", "plan.md", "CLAUDE.md", "coverage-floors.txt"]
+exclude = ["roms", "disks", "tapes", "testdata", "scripts", "plan.md", "CLAUDE.md", "coverage-floors.txt", "third_party", ".github", "docs/todo.md"]
+repository = "https://github.com/harrowm/bbc-rs"
+readme = "README.md"
 
 [dependencies]
 m6502 = { version = "0.4", features = ["serde"] }
