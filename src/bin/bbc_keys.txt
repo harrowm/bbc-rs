@@ -1,0 +1,18 @@
+Keyboard (positions match a BBC; symbols are typed by what they say)
+  F1-F10        f0-f9
+  F12 / Pause   BREAK   (hold Shift through it to boot the disc)
+  End           COPY
+  Backspace     DELETE
+  Insert        _ (underscore)
+  Caps Lock     on at power-up, as a real BBC (letters are typed with SHIFT)
+
+Shortcuts (Ctrl on Windows and Linux, Cmd on a Mac)
+  Ctrl/Cmd+O    open a disc in drive 0
+  Ctrl/Cmd+T    open a tape
+  Ctrl/Cmd+S    save a PNG screenshot (bbc-N.png)
+  Ctrl/Cmd+P    pause
+  F11           save a snapshot (bbc.snap)
+  Ctrl/Cmd+L    load it
+
+Drag a .ssd/.dsd (drive 0), .uef or .snap onto the window.
+Run > Power off and on keeps the discs and tape; BREAK keeps RAM.

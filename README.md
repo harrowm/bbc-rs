@@ -62,7 +62,15 @@ assert!(bbc.screen_contains("4"));
 ```
 
 Keys in the window: F1-F10 = f0-f9, F12/Pause = BREAK, End = COPY, Backspace = DELETE; Ctrl/Cmd+O disc,
-+T tape, +P pause, F11 snapshot, Ctrl/Cmd+L load snapshot. Mapping is by physical key position.
++T tape, +S PNG screenshot, +P pause, F11 snapshot, Ctrl/Cmd+L load snapshot. Letters and function keys map by
+physical position; symbols are typed by what they say.
+
+The menu bar has: **File** (open disc/tape, snapshots, screenshots), **Run** (BREAK, SHIFT+BREAK, power off and
+on, pause, speed 0.25x-8x), **Disc** (per drive: insert, new blank, catalogue, write protect, save, eject),
+**Tape** (insert, rewind, eject, position), **Sound** (mute), **View** (integer scaling, full screen) and **Help**.
+A status bar shows each drive's head track, whether a disc has unsaved changes, the tape position and motor.
+Drop a `.ssd`/`.dsd`, `.uef` or `.snap` on the window to load it. The 6845 variant is a command-line option
+(`--crtc hd|vl`), not a menu item.
 
 ## Testing
 

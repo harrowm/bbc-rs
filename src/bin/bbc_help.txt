@@ -5,4 +5,5 @@ bbc: BBC Micro Model B emulator
 --crtc picks the 6845 fitted: hd (Hitachi HD6845, default) or vl (VLSI VL6845). They differ only in corner cases.
 ROMs are found in DIR (default roms/): an os*.rom, a basic*.rom and optionally a dfs*.rom.
 Keys: F1-F10 = f0-f9, F12 or Pause = BREAK, End = COPY, Backspace = DELETE, Insert = _ .
-Ctrl/Cmd+O open disc, +T open tape, +P pause, F11 save snapshot (bbc.snap), Ctrl/Cmd+L load it.
+Ctrl/Cmd+O open disc, +T open tape, +S PNG screenshot, +P pause, F11 save snapshot (bbc.snap), Ctrl/Cmd+L load it.
+The window has a menu bar (File, Run, Disc, Tape, Sound, View, Help); files can be dropped on it.
