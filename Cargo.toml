@@ -1,6 +1,6 @@
 [package]
 name = "bbc-rs"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 description = "Cycle-accurate BBC Micro Model B emulator in Rust, built on the m6502 CPU crate"
 license = "MIT OR Apache-2.0"
