@@ -1,16 +1,31 @@
 //! The 6522 versatile interface adapter. The BBC Micro has two: the *system* VIA at `FE40` (keyboard,
-//! sound chip, the addressable latch, vertical sync and the ADC's end-of-conversion line) and the
-//! *user* VIA at `FE60` (the user port, the printer port and, for software, a spare pair of timers).
+//! sound chip, the addressable latch, vertical sync and the ADC's end-of-conversion line) and the *user*
+//! VIA at `FE60` (the user port, the printer port and, for software, a spare pair of timers).
 //!
-//! Began as the VIA in `atom-rs` (see docs/decisions.md D1 on licence provenance), extended with what the BBC needs: the four
-//! control lines CA1/CA2/CB1/CB2 with edge detection, handshake outputs, input latching, PB6 pulse
-//! counting for timer 2, and the shift register.
+//! Written from the Rockwell/WDC 6522 data sheet and the BBC Micro Advanced User Guide, then adjusted until
+//! it agreed with timing programs run on real machines (Tom Seddon's, dp111's and scarybeasts' VIA tests;
+//! see `tests/timing.rs`).
 //!
-//! Timing: one [`Via::tick`] is one 1 MHz clock. Timer 1 raises its flag `N+1` ticks after the
-//! write to T1C-H that loaded `N`, and free-runs with a period of `N+2`.
+//! # Time
 //!
-//! Simplified: the shift register shifts at the right rates and sets its flag after eight shifts,
-//! but the shifted bits only appear on CB2 and are only taken from CB2 in the internally clocked modes.
+//! One [`Via::tick`] is one 1 MHz clock. A CPU access happens between two ticks.
+//!
+//! * **Timer 1.** Writing T1C-H loads the counter from the latch on the next tick, and it then counts down
+//!   once a tick. The tick on which it goes from 0 to &FFFF is the underflow: the flag is set and the
+//!   counter reloads from the latch on the tick after, so a free-running timer with latch `N` has a
+//!   period of `N + 2` ticks and a one-shot's flag appears `N + 2` ticks after the write.
+//! * **Timer 2** is the same, but never reloads from the latch (it carries on counting down from &FFFF),
+//!   and sets its flag only once per write.
+//! * **The IRQ output** follows the flags one tick late when something is raised, and drops at once when
+//!   something is cleared. The 6502 takes an interrupt that was asserted when its access began, even if the
+//!   access itself clears it (`irq_seen`).
+//! * **Accesses at the moment a flag is set.** Reading T1C-L, or writing a timer 1 register or the IFR, in the
+//!   tick-gap after the T1 flag was set does not clear the flag.
+//!
+//! # Not modelled
+//!
+//! The shift register's internal clocking is approximate: it takes the right time and sets its flag
+//! after eight bits, and shifts bits through CB2, but the CB1 clock output does not toggle.
 
 use serde::{Deserialize, Serialize};
 
@@ -26,11 +41,12 @@ pub mod irq {
     pub const ANY: u8 = 0x80;
 }
 
+/// Auxiliary control register bits.
 const ACR_LATCH_A: u8 = 0x01;
 const ACR_LATCH_B: u8 = 0x02;
+const ACR_T2_PULSES: u8 = 0x20;
 const ACR_T1_FREE_RUN: u8 = 0x40;
 const ACR_T1_PB7: u8 = 0x80;
-const ACR_T2_PULSE_COUNT: u8 = 0x20;
 
 /// A read-only copy of the VIA's registers, for the debugger and tests.
 #[derive(Clone, Copy, Debug)]
@@ -48,519 +64,103 @@ pub struct ViaSnapshot {
     pub enables: u8,
 }
 
+/// How the shift register is clocked and which way it shifts (ACR bits 4-2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShiftMode {
+    Off,
+    InTimer2,
+    InPhi2,
+    InExternal,
+    OutFreeRun,
+    OutTimer2,
+    OutPhi2,
+    OutExternal,
+}
+
+impl ShiftMode {
+    fn from_acr(acr: u8) -> Self {
+        match (acr >> 2) & 7 {
+            0 => ShiftMode::Off,
+            1 => ShiftMode::InTimer2,
+            2 => ShiftMode::InPhi2,
+            3 => ShiftMode::InExternal,
+            4 => ShiftMode::OutFreeRun,
+            5 => ShiftMode::OutTimer2,
+            6 => ShiftMode::OutPhi2,
+            _ => ShiftMode::OutExternal,
+        }
+    }
+
+    fn shifts_out(self) -> bool {
+        matches!(
+            self,
+            ShiftMode::OutFreeRun
+                | ShiftMode::OutTimer2
+                | ShiftMode::OutPhi2
+                | ShiftMode::OutExternal
+        )
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Via {
-    output_a: u8,
-    output_b: u8,
-    direction_a: u8,
-    direction_b: u8,
-    /// The levels the outside world drives on the port pins.
+    // Ports. `input_*` are the levels the outside world drives onto the pins.
+    ora: u8,
+    orb: u8,
+    ddra: u8,
+    ddrb: u8,
     pub input_a: u8,
     pub input_b: u8,
     latched_a: u8,
     latched_b: u8,
 
-    t1_counter: u16,
-    t1_latch: u16,
-    t1_armed: bool,
-    t1_reload_pending: bool,
-    pb7_level: bool,
-    t2_counter: u16,
-    t2_latch_low: u8,
-    t2_armed: bool,
-    /// After T1C-H / T2C-H is written the counter holds for one clock before it starts counting.
-    t1_hold: bool,
-    /// The IRQ output is registered: it follows an interrupt flag a clock after the flag sets, but drops
-    /// as soon as the flag is cleared.
-    irq_q: bool,
-    /// The T1 flag was set on this very clock: a register access in the same clock (a write to T1C-H, T1L-H
-    /// or IFR, or a read of T1C-L) cannot clear it. Needed by the scarybeasts VIA test I2 and by
-    /// jsbeeb's TestTimings.
-    t1_justhit: bool,
-    t2_hold: bool,
-    pb6_was_high: bool,
-    /// ACR bit 5 as the timer saw it on the previous clock: switching T2 to or from pulse counting takes
-    /// effect a clock after the write (scarybeasts T23: a real BBC reads 251, 249).
-    t2_pulse_q: bool,
-
-    shift_register: u8,
-    shift_count: u8,
-    shift_divider: u16,
-    shift_running: bool,
-
-    aux_control: u8,
-    peripheral_control: u8,
-    flags: u8,
-    enables: u8,
-
+    // Control lines.
     ca1: bool,
-    cb1: bool,
     ca2_in: bool,
+    cb1: bool,
     cb2_in: bool,
     ca2_out: bool,
     cb2_out: bool,
-    /// CA2 pulse/handshake output: ticks of low remaining (pulse mode), or `None`.
+    /// A one-tick pulse on CA2 / CB2 is under way (output mode 5).
     ca2_pulse: bool,
-}
+    cb2_pulse: bool,
 
-impl Via {
-    pub fn new() -> Self {
-        Via {
-            output_a: 0,
-            output_b: 0,
-            direction_a: 0,
-            direction_b: 0,
-            input_a: 0xFF,
-            input_b: 0xFF,
-            latched_a: 0,
-            latched_b: 0,
-            t1_counter: 0xFFFF,
-            t1_latch: 0xFFFF,
-            t1_armed: false,
-            t1_reload_pending: false,
-            pb7_level: true,
-            t2_counter: 0xFFFF,
-            t2_latch_low: 0xFF,
-            t2_armed: false,
-            t1_hold: false,
-            irq_q: false,
-            t1_justhit: false,
-            t2_hold: false,
-            pb6_was_high: true,
-            t2_pulse_q: false,
-            shift_register: 0,
-            shift_count: 0,
-            shift_divider: 0,
-            shift_running: false,
-            aux_control: 0,
-            peripheral_control: 0,
-            flags: 0,
-            enables: 0,
-            ca1: false,
-            cb1: false,
-            ca2_in: false,
-            cb2_in: false,
-            ca2_out: true,
-            cb2_out: true,
-            ca2_pulse: false,
-        }
-    }
+    acr: u8,
+    pcr: u8,
+    ifr: u8,
+    ier: u8,
 
-    pub fn snapshot(&self) -> ViaSnapshot {
-        ViaSnapshot {
-            output_a: self.output_a,
-            output_b: self.output_b,
-            direction_a: self.direction_a,
-            direction_b: self.direction_b,
-            timer1: self.t1_counter,
-            timer1_latch: self.t1_latch,
-            timer2: self.t2_counter,
-            aux_control: self.aux_control,
-            peripheral_control: self.peripheral_control,
-            flags: self.flags,
-            enables: self.enables,
-        }
-    }
+    // Timer 1.
+    t1: u16,
+    t1_latch: u16,
+    t1_load: bool,
+    /// A write to T1C-H has started a timeout that has not happened yet (one-shot mode raises the flag only
+    /// once per write).
+    t1_armed: bool,
+    /// The T1 flag was set in the tick just gone, so a write to the timer in this gap does not clear it.
+    t1_just_set: bool,
+    /// The level T1 drives on PB7 when ACR bit 7 is set.
+    t1_pb7: bool,
 
-    /// The IRQ output: asserted while any enabled interrupt flag is set.
-    pub fn irq(&self) -> bool {
-        self.irq_q && self.flags & self.enables & 0x7F != 0
-    }
+    // Timer 2.
+    t2: u16,
+    t2_latch_low: u8,
+    t2_high_pending: u8,
+    t2_load: bool,
+    t2_armed: bool,
+    /// ACR bit 5 takes effect a tick after it is written.
+    t2_pulses: bool,
+    /// The PB6 level at the last tick, to find its falling edges.
+    pb6_before: bool,
 
-    /// What the chip drives on port A pins configured as outputs (the pins as a whole are
-    /// `output_a & direction_a | input_a & !direction_a`).
-    pub fn port_a_output(&self) -> u8 {
-        self.output_a
-    }
-    pub fn port_a_direction(&self) -> u8 {
-        self.direction_a
-    }
-    pub fn port_b_output(&self) -> u8 {
-        self.output_b
-    }
-    pub fn port_b_direction(&self) -> u8 {
-        self.direction_b
-    }
-    /// The level of the CA2 / CB2 output pins.
-    pub fn ca2_output(&self) -> bool {
-        self.ca2_out
-    }
-    pub fn cb2_output(&self) -> bool {
-        self.cb2_out
-    }
+    // Shift register.
+    sr: u8,
+    sr_bits_left: u8,
+    sr_clock: u32,
 
-    // ---- Control line inputs ---------------------------------------------------------------
-
-    /// Drive the CA1 input pin. An active edge (chosen by PCR bit 0) sets the CA1 flag.
-    pub fn set_ca1(&mut self, level: bool) {
-        if level == self.ca1 {
-            return;
-        }
-        self.ca1 = level;
-        let active_high = self.peripheral_control & 0x01 != 0;
-        if level == active_high {
-            self.flags |= irq::CA1;
-            if self.aux_control & ACR_LATCH_A != 0 {
-                self.latched_a = self.input_a;
-            }
-            // Handshake mode: a CA1 edge ends the CA2 low level.
-            if self.peripheral_control & 0x0E == 0x08 {
-                self.ca2_out = true;
-            }
-        }
-    }
-
-    /// Drive the CB1 input pin (PCR bit 4 chooses the active edge).
-    pub fn set_cb1(&mut self, level: bool) {
-        if level == self.cb1 {
-            return;
-        }
-        self.cb1 = level;
-        let active_high = self.peripheral_control & 0x10 != 0;
-        if level == active_high {
-            self.flags |= irq::CB1;
-            if self.aux_control & ACR_LATCH_B != 0 {
-                self.latched_b = self.input_b;
-            }
-            if self.peripheral_control & 0xE0 == 0x80 {
-                self.cb2_out = true;
-            }
-        }
-    }
-
-    /// Drive the CA2 pin when it is an input (PCR bits 3..1 = 0xx).
-    pub fn set_ca2(&mut self, level: bool) {
-        if level == self.ca2_in {
-            return;
-        }
-        self.ca2_in = level;
-        if self.peripheral_control & 0x08 == 0 {
-            let active_high = self.peripheral_control & 0x04 != 0;
-            if level == active_high {
-                self.flags |= irq::CA2;
-            }
-        }
-    }
-
-    pub fn set_cb2(&mut self, level: bool) {
-        if level == self.cb2_in {
-            return;
-        }
-        self.cb2_in = level;
-        if self.peripheral_control & 0x80 == 0 {
-            let active_high = self.peripheral_control & 0x40 != 0;
-            if level == active_high {
-                self.flags |= irq::CB2;
-            }
-        }
-    }
-
-    // ---- Clock -----------------------------------------------------------------------------
-
-    /// Advance one 1 MHz clock.
-    pub fn tick(&mut self) {
-        self.irq_q = self.flags & self.enables & 0x7F != 0;
-        self.t1_justhit = false;
-        if self.ca2_pulse {
-            self.ca2_pulse = false;
-            self.ca2_out = true;
-        }
-        self.tick_timer1();
-        self.tick_timer2();
-        self.tick_shift();
-    }
-
-    fn set_t1_flag(&mut self) {
-        self.flags |= irq::TIMER1;
-        self.t1_justhit = true;
-    }
-
-    fn clear_t1_flag_by_write(&mut self) {
-        if !self.t1_justhit {
-            self.flags &= !irq::TIMER1;
-        }
-    }
-
-    fn tick_timer1(&mut self) {
-        if self.t1_hold {
-            self.t1_hold = false;
-            return;
-        }
-        if self.t1_reload_pending {
-            self.t1_counter = self.t1_latch;
-            self.t1_reload_pending = false;
-            return;
-        }
-        if self.t1_counter == 0 {
-            let free = self.aux_control & ACR_T1_FREE_RUN != 0;
-            if self.t1_armed {
-                self.set_t1_flag();
-                if free {
-                    self.pb7_level = !self.pb7_level;
-                } else {
-                    self.t1_armed = false;
-                    self.pb7_level = true;
-                }
-            }
-            // The counter reloads from the latches on every underflow, one-shot or free-running; in
-            // one-shot mode only the flag and PB7 are suppressed after the first. (Agrees with jsbeeb's
-            // TestTimings expectations; not independently checked on hardware.)
-            self.t1_reload_pending = true;
-        }
-        self.t1_counter = self.t1_counter.wrapping_sub(1);
-    }
-
-    fn tick_timer2(&mut self) {
-        let pulse_counting = self.t2_pulse_q;
-        self.t2_pulse_q = self.aux_control & ACR_T2_PULSE_COUNT != 0;
-        if self.t2_hold {
-            self.t2_hold = false;
-            return;
-        }
-        if pulse_counting {
-            // PB6 as the pin sees it: our own output if DDRB makes it one (a real BBC counts the
-            // falling edge made by switching PB6 to an output holding 0).
-            let pin = (self.output_b & self.direction_b) | (self.input_b & !self.direction_b);
-            let high = pin & 0x40 != 0;
-            let falling = self.pb6_was_high && !high;
-            self.pb6_was_high = high;
-            if !falling {
-                return;
-            }
-        }
-        if self.t2_counter == 0 && self.t2_armed {
-            self.flags |= irq::TIMER2;
-            self.t2_armed = false;
-        }
-        self.t2_counter = self.t2_counter.wrapping_sub(1);
-    }
-
-    /// Shift register: `ACR` bits 4..2 pick the mode. Modes 0 and the externally clocked ones (3, 7)
-    /// do not shift here; the others take a shift every `period` ticks and flag after eight.
-    fn tick_shift(&mut self) {
-        if !self.shift_running {
-            return;
-        }
-        let mode = (self.aux_control >> 2) & 7;
-        let period = match mode {
-            1 | 4 | 5 => self.t2_latch_low as u16 + 2,
-            2 | 6 => 2,
-            _ => return,
-        };
-        self.shift_divider += 1;
-        if self.shift_divider < period {
-            return;
-        }
-        self.shift_divider = 0;
-        if mode >= 4 {
-            self.cb2_out = self.shift_register & 0x80 != 0;
-            self.shift_register = self.shift_register.rotate_left(1);
-        } else {
-            self.shift_register = (self.shift_register << 1) | self.cb2_in as u8;
-        }
-        self.shift_count += 1;
-        if self.shift_count == 8 {
-            self.shift_count = 0;
-            self.flags |= irq::SHIFT;
-            // Mode 5 (free-running out) never stops; the others do.
-            if mode != 5 {
-                self.shift_running = false;
-            }
-        }
-    }
-
-    fn start_shift(&mut self) {
-        let mode = (self.aux_control >> 2) & 7;
-        self.flags &= !irq::SHIFT;
-        if mode != 0 {
-            self.shift_running = true;
-            self.shift_count = 0;
-            self.shift_divider = 0;
-        }
-    }
-
-    // ---- Registers -------------------------------------------------------------------------
-
-    pub fn read(&mut self, addr: u16) -> u8 {
-        match addr & 0xF {
-            0x0 => {
-                self.flags &= !(irq::CB1 | if self.cb2_independent() { 0 } else { irq::CB2 });
-                self.read_port_b()
-            }
-            0x1 => {
-                self.flags &= !(irq::CA1 | if self.ca2_independent() { 0 } else { irq::CA2 });
-                self.ca2_handshake_after_access();
-                self.read_port_a()
-            }
-            0x2 => self.direction_b,
-            0x3 => self.direction_a,
-            0x4 => {
-                if !self.t1_justhit {
-                    self.flags &= !irq::TIMER1;
-                }
-                self.t1_counter as u8
-            }
-            0x5 => (self.t1_counter >> 8) as u8,
-            0x6 => self.t1_latch as u8,
-            0x7 => (self.t1_latch >> 8) as u8,
-            0x8 => {
-                self.flags &= !irq::TIMER2;
-                self.t2_counter as u8
-            }
-            0x9 => (self.t2_counter >> 8) as u8,
-            0xA => {
-                let value = self.shift_register;
-                self.start_shift();
-                value
-            }
-            0xB => self.aux_control,
-            0xC => self.peripheral_control,
-            0xD => self.read_flags(),
-            0xE => self.enables | irq::ANY,
-            _ => self.read_port_a(),
-        }
-    }
-
-    pub fn write(&mut self, addr: u16, value: u8) {
-        match addr & 0xF {
-            0x0 => {
-                self.flags &= !(irq::CB1 | if self.cb2_independent() { 0 } else { irq::CB2 });
-                self.output_b = value;
-                if self.peripheral_control & 0xE0 == 0x80 {
-                    self.cb2_out = false;
-                }
-            }
-            0x1 => {
-                self.flags &= !(irq::CA1 | if self.ca2_independent() { 0 } else { irq::CA2 });
-                self.output_a = value;
-                self.ca2_handshake_after_access();
-            }
-            0x2 => self.direction_b = value,
-            0x3 => self.direction_a = value,
-            0x4 | 0x6 => self.t1_latch = (self.t1_latch & 0xFF00) | value as u16,
-            0x5 => {
-                self.t1_latch = (self.t1_latch & 0x00FF) | ((value as u16) << 8);
-                self.t1_counter = self.t1_latch;
-                self.t1_hold = true;
-                self.t1_armed = true;
-                self.t1_reload_pending = false;
-                self.clear_t1_flag_by_write();
-                if self.aux_control & ACR_T1_PB7 != 0 {
-                    self.pb7_level = false;
-                }
-            }
-            0x7 => {
-                self.t1_latch = (self.t1_latch & 0x00FF) | ((value as u16) << 8);
-                self.clear_t1_flag_by_write();
-            }
-            0x8 => self.t2_latch_low = value,
-            0x9 => {
-                self.t2_counter = ((value as u16) << 8) | self.t2_latch_low as u16;
-                self.t2_hold = true;
-                self.t2_armed = true;
-                self.flags &= !irq::TIMER2;
-            }
-            0xA => {
-                self.shift_register = value;
-                self.start_shift();
-            }
-            0xB => {
-                // Switching to one-shot in the very clock the flag sets makes that timeout the one
-                // shot (scarybeasts AC3 and AC6).
-                if value & ACR_T1_FREE_RUN == 0 && self.t1_justhit {
-                    self.t1_armed = false;
-                }
-                self.aux_control = value;
-                if (value >> 2) & 7 == 0 {
-                    self.shift_running = false;
-                }
-            }
-            0xC => {
-                self.peripheral_control = value;
-                self.apply_output_modes();
-            }
-            0xD => {
-                let keep = if self.t1_justhit {
-                    self.flags & irq::TIMER1
-                } else {
-                    0
-                };
-                self.flags &= !(value & 0x7F);
-                self.flags |= keep;
-            }
-            0xE => {
-                if value & irq::ANY != 0 {
-                    self.enables |= value & 0x7F;
-                } else {
-                    self.enables &= !(value & 0x7F);
-                }
-            }
-            _ => self.output_a = value,
-        }
-    }
-
-    fn ca2_independent(&self) -> bool {
-        matches!(self.peripheral_control & 0x0E, 0x02 | 0x06)
-    }
-
-    fn cb2_independent(&self) -> bool {
-        matches!(self.peripheral_control & 0xE0, 0x20 | 0x60)
-    }
-
-    /// After a PCR write, CA2/CB2 in manual output modes take their level at once.
-    fn apply_output_modes(&mut self) {
-        match self.peripheral_control & 0x0E {
-            0x0C => self.ca2_out = false,
-            0x0E => self.ca2_out = true,
-            0x08 | 0x0A => self.ca2_out = true,
-            _ => {}
-        }
-        match self.peripheral_control & 0xE0 {
-            0xC0 => self.cb2_out = false,
-            0xE0 => self.cb2_out = true,
-            0x80 | 0xA0 => self.cb2_out = true,
-            _ => {}
-        }
-    }
-
-    /// Reading or writing ORA drives the CA2 handshake or pulse output.
-    fn ca2_handshake_after_access(&mut self) {
-        match self.peripheral_control & 0x0E {
-            0x08 => self.ca2_out = false,
-            0x0A => {
-                self.ca2_out = false;
-                self.ca2_pulse = true;
-            }
-            _ => {}
-        }
-    }
-
-    fn read_port_a(&self) -> u8 {
-        let pins = if self.aux_control & ACR_LATCH_A != 0 {
-            self.latched_a
-        } else {
-            self.input_a
-        };
-        (self.output_a & self.direction_a) | (pins & !self.direction_a)
-    }
-
-    fn read_port_b(&self) -> u8 {
-        let pins = if self.aux_control & ACR_LATCH_B != 0 {
-            self.latched_b
-        } else {
-            self.input_b
-        };
-        let mut value = (self.output_b & self.direction_b) | (pins & !self.direction_b);
-        if self.aux_control & ACR_T1_PB7 != 0 {
-            value = (value & 0x7F) | ((self.pb7_level as u8) << 7);
-        }
-        value
-    }
-
-    fn read_flags(&self) -> u8 {
-        let any = if self.irq() { irq::ANY } else { 0 };
-        (self.flags & 0x7F) | any
-    }
+    // Interrupt output.
+    irq_out: bool,
+    irq_seen: bool,
 }
 
 impl Default for Via {
@@ -569,399 +169,848 @@ impl Default for Via {
     }
 }
 
+impl Via {
+    pub fn new() -> Self {
+        Via {
+            ora: 0,
+            orb: 0,
+            ddra: 0,
+            ddrb: 0,
+            input_a: 0xFF,
+            input_b: 0xFF,
+            latched_a: 0xFF,
+            latched_b: 0xFF,
+            ca1: false,
+            ca2_in: false,
+            cb1: false,
+            cb2_in: false,
+            ca2_out: true,
+            cb2_out: true,
+            ca2_pulse: false,
+            cb2_pulse: false,
+            acr: 0,
+            pcr: 0,
+            ifr: 0,
+            ier: 0,
+            t1: 0xFFFF,
+            t1_latch: 0xFFFF,
+            t1_load: false,
+            t1_armed: false,
+            t1_just_set: false,
+            t1_pb7: true,
+            t2: 0xFFFF,
+            t2_latch_low: 0xFF,
+            t2_high_pending: 0xFF,
+            t2_load: false,
+            t2_armed: false,
+            t2_pulses: false,
+            pb6_before: true,
+            sr: 0,
+            sr_bits_left: 0,
+            sr_clock: 0,
+            irq_out: false,
+            irq_seen: false,
+        }
+    }
+
+    pub fn snapshot(&self) -> ViaSnapshot {
+        ViaSnapshot {
+            output_a: self.ora,
+            output_b: self.orb,
+            direction_a: self.ddra,
+            direction_b: self.ddrb,
+            timer1: self.t1,
+            timer1_latch: self.t1_latch,
+            timer2: self.t2,
+            aux_control: self.acr,
+            peripheral_control: self.pcr,
+            flags: self.ifr,
+            enables: self.ier,
+        }
+    }
+
+    // ---- Outputs -----------------------------------------------------------------------------
+
+    fn pending(&self) -> bool {
+        self.ifr & self.ier & 0x7F != 0
+    }
+
+    /// Is the IRQ line asserted (as the CPU would see it)?
+    pub fn irq(&self) -> bool {
+        self.irq_out || self.irq_seen
+    }
+
+    /// What the port A pins are driven to by the VIA (input bits read as zero).
+    pub fn port_a_output(&self) -> u8 {
+        self.ora & self.ddra
+    }
+
+    pub fn port_a_direction(&self) -> u8 {
+        self.ddra
+    }
+
+    pub fn port_b_output(&self) -> u8 {
+        self.orb & self.ddrb
+    }
+
+    pub fn port_b_direction(&self) -> u8 {
+        self.ddrb
+    }
+
+    pub fn ca2_output(&self) -> bool {
+        self.ca2_out
+    }
+
+    pub fn cb2_output(&self) -> bool {
+        self.cb2_out
+    }
+
+    // ---- Control line inputs -----------------------------------------------------------------
+
+    fn set_flag(&mut self, bits: u8) {
+        self.ifr |= bits;
+    }
+
+    pub fn set_ca1(&mut self, level: bool) {
+        if level == self.ca1 {
+            return;
+        }
+        self.ca1 = level;
+        let active = level == (self.pcr & 0x01 != 0);
+        if active {
+            self.set_flag(irq::CA1);
+            if self.acr & ACR_LATCH_A != 0 {
+                self.latched_a = self.pins_a();
+            }
+            // In handshake mode the CA2 output goes high again on the active CA1 edge.
+            if (self.pcr >> 1) & 7 == 4 {
+                self.ca2_out = true;
+            }
+        }
+    }
+
+    pub fn set_ca2(&mut self, level: bool) {
+        if level == self.ca2_in {
+            return;
+        }
+        self.ca2_in = level;
+        // Only the input modes (PCR bit 3 clear) watch the pin.
+        if self.pcr & 0x08 == 0 && level == (self.pcr & 0x04 != 0) {
+            self.set_flag(irq::CA2);
+        }
+    }
+
+    pub fn set_cb1(&mut self, level: bool) {
+        if level == self.cb1 {
+            return;
+        }
+        self.cb1 = level;
+        let active = level == (self.pcr & 0x10 != 0);
+        if active {
+            self.set_flag(irq::CB1);
+            if self.acr & ACR_LATCH_B != 0 {
+                self.latched_b = self.pins_b();
+            }
+            if (self.pcr >> 5) & 7 == 4 {
+                self.cb2_out = true;
+            }
+        }
+        // An external shift clock moves the register on its rising edge.
+        if level
+            && matches!(
+                ShiftMode::from_acr(self.acr),
+                ShiftMode::InExternal | ShiftMode::OutExternal
+            )
+        {
+            self.shift_one();
+        }
+    }
+
+    pub fn set_cb2(&mut self, level: bool) {
+        if level == self.cb2_in {
+            return;
+        }
+        self.cb2_in = level;
+        if self.pcr & 0x80 == 0 && level == (self.pcr & 0x40 != 0) {
+            self.set_flag(irq::CB2);
+        }
+    }
+
+    // ---- Pins --------------------------------------------------------------------------------
+
+    fn pins_a(&self) -> u8 {
+        (self.ora & self.ddra) | (self.input_a & !self.ddra)
+    }
+
+    fn pins_b(&self) -> u8 {
+        let mut pins = (self.orb & self.ddrb) | (self.input_b & !self.ddrb);
+        if self.acr & ACR_T1_PB7 != 0 {
+            pins = (pins & 0x7F) | if self.t1_pb7 { 0x80 } else { 0 };
+        }
+        pins
+    }
+
+    // ---- Time --------------------------------------------------------------------------------
+
+    pub fn tick(&mut self) {
+        // The interrupt output has caught up with the flags.
+        self.irq_out = self.pending();
+        self.irq_seen = false;
+        self.t1_just_set = false;
+
+        self.tick_timer1();
+        self.tick_timer2();
+        self.tick_shift();
+
+        if self.ca2_pulse {
+            self.ca2_pulse = false;
+            self.ca2_out = true;
+        }
+        if self.cb2_pulse {
+            self.cb2_pulse = false;
+            self.cb2_out = true;
+        }
+    }
+
+    fn tick_timer1(&mut self) {
+        if self.t1_load {
+            self.t1 = self.t1_latch;
+            self.t1_load = false;
+            return;
+        }
+        let (next, underflow) = self.t1.overflowing_sub(1);
+        self.t1 = next;
+        if !underflow {
+            return;
+        }
+        // The counter goes round again from the latch on the next tick, in either mode.
+        self.t1_load = true;
+        // A timeout only raises the flag if one was started: by a write to T1C-H, and then (in one-shot mode)
+        // only the first. Switching to free-running mode afterwards does not start it again.
+        if self.t1_armed {
+            let free_run = self.acr & ACR_T1_FREE_RUN != 0;
+            self.set_flag(irq::TIMER1);
+            self.t1_just_set = true;
+            self.t1_pb7 = if free_run { !self.t1_pb7 } else { true };
+            self.t1_armed = free_run;
+        }
+    }
+
+    fn tick_timer2(&mut self) {
+        let pb6 = if self.ddrb & 0x40 != 0 {
+            self.orb & 0x40 != 0
+        } else {
+            self.input_b & 0x40 != 0
+        };
+        let falling_edge = self.pb6_before && !pb6;
+        self.pb6_before = pb6;
+        let counting_pulses = self.t2_pulses;
+        self.t2_pulses = self.acr & ACR_T2_PULSES != 0;
+
+        if self.t2_load {
+            self.t2 = u16::from_le_bytes([self.t2_latch_low, self.t2_high_pending]);
+            self.t2_load = false;
+            return;
+        }
+        if counting_pulses && !falling_edge {
+            return;
+        }
+        let (next, underflow) = self.t2.overflowing_sub(1);
+        self.t2 = next;
+        if underflow && self.t2_armed {
+            self.set_flag(irq::TIMER2);
+            self.t2_armed = false;
+        }
+    }
+
+    // ---- Shift register ----------------------------------------------------------------------
+
+    fn shift_one(&mut self) {
+        if self.sr_bits_left == 0 {
+            return;
+        }
+        let mode = ShiftMode::from_acr(self.acr);
+        if mode.shifts_out() {
+            self.cb2_out = self.sr & 0x80 != 0;
+            self.sr = self.sr << 1 | u8::from(self.cb2_out);
+        } else {
+            self.sr = self.sr << 1 | u8::from(self.cb2_in);
+        }
+        self.sr_bits_left -= 1;
+        if self.sr_bits_left == 0 && mode != ShiftMode::OutFreeRun {
+            self.set_flag(irq::SHIFT);
+        } else if self.sr_bits_left == 0 {
+            self.sr_bits_left = 8; // free-running output never stops
+        }
+    }
+
+    fn tick_shift(&mut self) {
+        let mode = ShiftMode::from_acr(self.acr);
+        let period = match mode {
+            ShiftMode::InTimer2 | ShiftMode::OutTimer2 | ShiftMode::OutFreeRun => {
+                2 * (u32::from(self.t2_latch_low) + 2)
+            }
+            ShiftMode::InPhi2 | ShiftMode::OutPhi2 => 2,
+            _ => return,
+        };
+        if self.sr_bits_left == 0 {
+            return;
+        }
+        self.sr_clock += 1;
+        if self.sr_clock >= period {
+            self.sr_clock = 0;
+            self.shift_one();
+        }
+    }
+
+    fn start_shifting(&mut self) {
+        if ShiftMode::from_acr(self.acr) != ShiftMode::Off {
+            self.sr_bits_left = 8;
+            self.sr_clock = 0;
+        }
+    }
+
+    // ---- Register access ---------------------------------------------------------------------
+
+    /// Remember that the CPU found the interrupt line asserted as this access began.
+    fn note_irq_seen(&mut self) {
+        if self.irq_out {
+            self.irq_seen = true;
+        }
+    }
+
+    /// After a flag or enable changes by CPU access: a line that has dropped drops at once.
+    fn settle_irq(&mut self) {
+        if !self.pending() {
+            self.irq_out = false;
+        }
+    }
+
+    fn ca2_mode(&self) -> u8 {
+        (self.pcr >> 1) & 7
+    }
+
+    fn cb2_mode(&self) -> u8 {
+        (self.pcr >> 5) & 7
+    }
+
+    /// Reading or writing port A: clear the CA flags (CA2's only if it is not an "independent" input) and
+    /// run the CA2 handshake.
+    fn touch_port_a(&mut self) {
+        self.ifr &= !irq::CA1;
+        if !matches!(self.ca2_mode(), 1 | 3) {
+            self.ifr &= !irq::CA2;
+        }
+        match self.ca2_mode() {
+            4 => self.ca2_out = false,
+            5 => {
+                self.ca2_out = false;
+                self.ca2_pulse = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn touch_port_b(&mut self) {
+        self.ifr &= !irq::CB1;
+        if !matches!(self.cb2_mode(), 1 | 3) {
+            self.ifr &= !irq::CB2;
+        }
+        match self.cb2_mode() {
+            4 => self.cb2_out = false,
+            5 => {
+                self.cb2_out = false;
+                self.cb2_pulse = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_pcr(&mut self) {
+        match self.ca2_mode() {
+            6 => self.ca2_out = false,
+            7 => self.ca2_out = true,
+            _ => {}
+        }
+        match self.cb2_mode() {
+            6 => self.cb2_out = false,
+            7 => self.cb2_out = true,
+            _ => {}
+        }
+    }
+
+    pub fn read(&mut self, addr: u16) -> u8 {
+        self.note_irq_seen();
+        let value = match addr & 0x0F {
+            0x0 => {
+                let pins = if self.acr & ACR_LATCH_B != 0 {
+                    (self.latched_b & !self.ddrb) | (self.orb & self.ddrb)
+                } else {
+                    self.pins_b()
+                };
+                self.touch_port_b();
+                if self.acr & ACR_T1_PB7 != 0 {
+                    (pins & 0x7F) | if self.t1_pb7 { 0x80 } else { 0 }
+                } else {
+                    pins
+                }
+            }
+            0x1 => {
+                let value = if self.acr & ACR_LATCH_A != 0 {
+                    self.latched_a
+                } else {
+                    self.pins_a()
+                };
+                self.touch_port_a();
+                value
+            }
+            0x2 => self.ddrb,
+            0x3 => self.ddra,
+            0x4 => {
+                if !self.t1_just_set {
+                    self.ifr &= !irq::TIMER1;
+                }
+                self.t1 as u8
+            }
+            0x5 => (self.t1 >> 8) as u8,
+            0x6 => self.t1_latch as u8,
+            0x7 => (self.t1_latch >> 8) as u8,
+            0x8 => {
+                self.ifr &= !irq::TIMER2;
+                self.t2 as u8
+            }
+            0x9 => (self.t2 >> 8) as u8,
+            0xA => {
+                let value = self.sr;
+                self.ifr &= !irq::SHIFT;
+                self.start_shifting();
+                value
+            }
+            0xB => self.acr,
+            0xC => self.pcr,
+            0xD => self.ifr | if self.pending() { irq::ANY } else { 0 },
+            0xE => self.ier | 0x80,
+            _ => {
+                if self.acr & ACR_LATCH_A != 0 {
+                    self.latched_a
+                } else {
+                    self.pins_a()
+                }
+            }
+        };
+        self.settle_irq();
+        value
+    }
+
+    pub fn write(&mut self, addr: u16, value: u8) {
+        self.note_irq_seen();
+        match addr & 0x0F {
+            0x0 => {
+                self.orb = value;
+                self.touch_port_b();
+            }
+            0x1 => {
+                self.ora = value;
+                self.touch_port_a();
+            }
+            0x2 => self.ddrb = value,
+            0x3 => self.ddra = value,
+            0x4 | 0x6 => {
+                self.t1_latch = (self.t1_latch & 0xFF00) | u16::from(value);
+            }
+            0x5 => {
+                self.t1_latch = (self.t1_latch & 0x00FF) | u16::from(value) << 8;
+                self.t1_load = true;
+                self.t1_armed = true;
+                if !self.t1_just_set {
+                    self.ifr &= !irq::TIMER1;
+                }
+                self.t1_pb7 = false;
+            }
+            0x7 => {
+                self.t1_latch = (self.t1_latch & 0x00FF) | u16::from(value) << 8;
+                if !self.t1_just_set {
+                    self.ifr &= !irq::TIMER1;
+                }
+            }
+            0x8 => self.t2_latch_low = value,
+            0x9 => {
+                self.t2_high_pending = value;
+                self.t2_load = true;
+                self.t2_armed = true;
+                self.ifr &= !irq::TIMER2;
+            }
+            0xA => {
+                self.sr = value;
+                self.ifr &= !irq::SHIFT;
+                self.start_shifting();
+            }
+            0xB => {
+                self.acr = value;
+                // Switching to one-shot in the tick-gap after a timeout makes that timeout the one shot.
+                if self.t1_just_set && value & ACR_T1_FREE_RUN == 0 {
+                    self.t1_armed = false;
+                }
+            }
+            0xC => {
+                self.pcr = value;
+                self.apply_pcr();
+            }
+            0xD => {
+                let mut clear = value & 0x7F;
+                if self.t1_just_set {
+                    clear &= !irq::TIMER1; // too late to clear a flag that was only just set
+                }
+                self.ifr &= !clear;
+            }
+            0xE => {
+                if value & 0x80 != 0 {
+                    self.ier |= value & 0x7F;
+                } else {
+                    self.ier &= !(value & 0x7F);
+                }
+            }
+            _ => self.ora = value,
+        }
+        self.settle_irq();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const ORB: u16 = 0x0;
-    const ORA: u16 = 0x1;
-    const DDRB: u16 = 0x2;
-    const DDRA: u16 = 0x3;
-    const T1C_L: u16 = 0x4;
-    const T1C_H: u16 = 0x5;
-    const T1L_L: u16 = 0x6;
-    const T1L_H: u16 = 0x7;
-    const T2C_L: u16 = 0x8;
-    const T2C_H: u16 = 0x9;
-    const SR: u16 = 0xA;
-    const ACR: u16 = 0xB;
-    const PCR: u16 = 0xC;
-    const IFR: u16 = 0xD;
-    const IER: u16 = 0xE;
+    fn via() -> Via {
+        Via::new()
+    }
 
-    fn run(via: &mut Via, cycles: u32) {
-        for _ in 0..cycles {
-            via.tick();
+    fn ticks(v: &mut Via, n: u32) {
+        for _ in 0..n {
+            v.tick();
+        }
+    }
+
+    /// Write T1 latch low and high (which starts the timer) and count the ticks to the flag.
+    fn ticks_to_timer1_flag(v: &mut Via, n: u16) -> u32 {
+        v.write(4, n as u8);
+        v.write(5, (n >> 8) as u8);
+        let mut t = 0;
+        while v.read(0xD) & irq::TIMER1 == 0 {
+            v.tick();
+            t += 1;
+            assert!(t < 200_000, "the timer never fired");
+        }
+        t
+    }
+
+    #[test]
+    fn ports_read_outputs_where_the_direction_says_output_and_pins_elsewhere() {
+        let mut v = via();
+        v.write(3, 0xF0); // DDRA: high nibble output
+        v.write(1, 0xA5);
+        v.input_a = 0x3C;
+        assert_eq!(v.read(1), 0xA0 | 0x0C);
+        assert_eq!(v.port_a_output(), 0xA0);
+        assert_eq!(v.port_a_direction(), 0xF0);
+        v.write(2, 0x0F);
+        v.write(0, 0x77);
+        v.input_b = 0xC0;
+        assert_eq!(v.read(0), 0xC0 | 0x07);
+        assert_eq!(v.port_b_output(), 0x07);
+    }
+
+    #[test]
+    fn timer_1_one_shot_flags_n_plus_2_ticks_after_the_write() {
+        for n in [0u16, 1, 2, 10, 255, 256, 1000] {
+            let mut v = via();
+            assert_eq!(
+                ticks_to_timer1_flag(&mut v, n),
+                u32::from(n) + 2,
+                "latch {n}"
+            );
         }
     }
 
     #[test]
-    fn output_pins_follow_direction_register() {
-        let mut via = Via::new();
-        via.input_a = 0b1111_0000;
-        via.write(DDRA, 0x0F);
-        via.write(ORA, 0xFF);
-        assert_eq!(via.read(ORA), 0xFF);
-        via.write(ORA, 0x00);
-        assert_eq!(via.read(ORA), 0b1111_0000);
-    }
-
-    #[test]
-    fn timer1_one_shot_irq_asserts_n_plus_3_clocks_after_the_write() {
-        // One clock of hold after the write, N clocks to count down to zero, one to underflow (the flag
-        // sets) and one more for the registered IRQ output.
-        let mut via = Via::new();
-        via.write(IER, 0xC0);
-        via.write(T1C_L, 10);
-        via.write(T1C_H, 0);
-        run(&mut via, 12);
-        assert!(!via.irq());
-        run(&mut via, 1);
-        assert!(via.irq());
-        assert_eq!(via.read(IFR), 0xC0);
-        via.read(T1C_L);
-        assert!(!via.irq());
-        run(&mut via, 100);
-        assert!(!via.irq(), "one-shot fires once");
-    }
-
-    #[test]
-    fn timer1_free_run_repeats_every_n_plus_2_cycles() {
-        let mut via = Via::new();
-        via.write(ACR, 0x40);
-        via.write(IER, 0xC0);
-        via.write(T1C_L, 10);
-        via.write(T1C_H, 0);
-        run(&mut via, 13);
-        assert!(via.irq());
-        via.read(T1C_L);
-        run(&mut via, 11);
-        assert!(!via.irq());
-        run(&mut via, 1);
-        assert!(via.irq());
-    }
-
-    #[test]
-    fn timer1_latch_writes_do_not_start_the_timer() {
-        let mut via = Via::new();
-        via.write(IER, 0xC0);
-        via.write(T1L_L, 3);
-        via.write(T1L_H, 0);
-        run(&mut via, 20);
-        assert!(!via.irq());
-        assert_eq!(via.read(T1L_L), 3);
-        assert_eq!(via.read(T1L_H), 0);
-    }
-
-    #[test]
-    fn pb7_toggles_with_timer1_in_free_run_output_mode() {
-        let mut via = Via::new();
-        via.write(ACR, 0xC0);
-        via.write(T1C_L, 4);
-        via.write(T1C_H, 0);
-        assert_eq!(via.read(ORB) & 0x80, 0);
-        run(&mut via, 5);
-        assert_eq!(via.read(ORB) & 0x80, 0);
-        run(&mut via, 1);
-        assert_eq!(via.read(ORB) & 0x80, 0x80);
-        run(&mut via, 6);
-        assert_eq!(via.read(ORB) & 0x80, 0);
-    }
-
-    #[test]
-    fn the_counter_holds_for_a_clock_after_the_high_byte_is_written() {
-        let mut via = Via::new();
-        via.write(T2C_L, 9);
-        via.write(T2C_H, 0);
-        assert_eq!(via.read(T2C_L), 9);
-        run(&mut via, 1);
-        assert_eq!(via.read(T2C_L), 9, "held for one clock");
-        run(&mut via, 1);
-        assert_eq!(via.read(T2C_L), 8);
-    }
-
-    #[test]
-    fn a_one_shot_timer1_keeps_cycling_from_its_latch_without_new_interrupts() {
-        let mut via = Via::new();
-        via.write(IER, 0xC0);
-        via.write(T1C_L, 4);
-        via.write(T1C_H, 0);
-        run(&mut via, 7);
-        assert!(via.irq());
-        via.read(T1C_L);
-        run(&mut via, 40);
-        assert!(!via.irq(), "only one interrupt in one-shot mode");
-        // The counter was reloaded from the latch on each underflow, so it stays small.
-        assert!(via.read(T1C_H) == 0 && via.read(T1C_L) <= 4);
-    }
-
-    #[test]
-    fn timer2_one_shot() {
-        let mut via = Via::new();
-        via.write(IER, 0xA0);
-        via.write(T2C_L, 5);
-        via.write(T2C_H, 0);
-        run(&mut via, 6);
-        assert!(!via.irq());
-        run(&mut via, 1);
-        assert_eq!(
-            via.read(IFR) & 0x20,
-            0x20,
-            "flag set N+2 clocks after the write"
-        );
-        assert!(!via.irq(), "the IRQ output follows a clock later");
-        run(&mut via, 1);
-        assert!(via.irq());
-        via.write(IFR, 0x20);
-        assert!(!via.irq());
-    }
-
-    #[test]
-    fn timer2_counts_pb6_pulses_when_asked() {
-        let mut via = Via::new();
-        via.write(ACR, 0x20);
-        via.write(T2C_L, 2);
-        via.write(T2C_H, 0);
-        run(&mut via, 50);
-        assert_eq!(via.snapshot().flags & irq::TIMER2, 0);
-        for _ in 0..3 {
-            via.input_b = 0x00;
-            via.tick();
-            via.input_b = 0x40;
-            via.tick();
+    fn timer_1_free_run_repeats_every_n_plus_2_ticks() {
+        let mut v = via();
+        v.write(0xB, ACR_T1_FREE_RUN);
+        v.write(4, 20);
+        v.write(5, 0);
+        let mut times = Vec::new();
+        for t in 1..=200u32 {
+            v.tick();
+            v.read(4); // clear the flag (too late to clear one set on the tick just gone)
+            if v.read(0xD) & irq::TIMER1 != 0 {
+                times.push(t);
+            }
         }
-        assert_ne!(via.snapshot().flags & irq::TIMER2, 0);
+        assert_eq!(times, vec![22, 44, 66, 88, 110, 132, 154, 176, 198]);
     }
 
     #[test]
-    fn disabled_interrupts_do_not_assert_irq() {
-        let mut via = Via::new();
-        via.write(T1C_L, 2);
-        via.write(T1C_H, 0);
-        run(&mut via, 5);
-        assert!(!via.irq());
-        assert_eq!(via.read(IFR), 0x40);
+    fn one_shot_flags_once_and_free_run_forever() {
+        let mut v = via();
+        ticks_to_timer1_flag(&mut v, 5);
+        v.tick();
+        v.read(4);
+        ticks(&mut v, 200_000);
+        assert_eq!(v.read(0xD) & irq::TIMER1, 0, "the one-shot does not repeat");
     }
 
     #[test]
-    fn ier_set_and_clear_modes() {
-        let mut via = Via::new();
-        via.write(IER, 0x82);
-        via.write(IER, 0xC0);
-        assert_eq!(via.read(IER), 0xC2);
-        via.write(IER, 0x42);
-        assert_eq!(via.read(IER), 0x80);
+    fn reading_t1_low_or_writing_t1_high_clears_the_flag() {
+        let mut v = via();
+        ticks_to_timer1_flag(&mut v, 3);
+        ticks(&mut v, 2);
+        assert_ne!(v.read(0xD) & irq::TIMER1, 0);
+        v.read(4);
+        assert_eq!(v.read(0xD) & irq::TIMER1, 0);
+        ticks_to_timer1_flag(&mut v, 3);
+        ticks(&mut v, 2);
+        v.write(5, 0x10);
+        assert_eq!(v.read(0xD) & irq::TIMER1, 0);
     }
 
     #[test]
-    fn ca1_negative_edge_sets_flag_and_reading_port_a_clears_it() {
-        let mut via = Via::new();
-        via.set_ca1(true);
+    fn timer_1_pb7_goes_low_on_the_write_and_high_at_the_timeout() {
+        let mut v = via();
+        v.write(0xB, ACR_T1_PB7);
+        v.write(2, 0x80);
+        v.write(4, 6);
+        v.write(5, 0);
+        assert_eq!(v.read(0) & 0x80, 0);
+        ticks(&mut v, 8);
+        assert_eq!(v.read(0) & 0x80, 0x80);
+    }
+
+    #[test]
+    fn timer_2_flags_once_per_write_and_keeps_counting() {
+        let mut v = via();
+        v.write(8, 4);
+        v.write(9, 0);
+        let mut t = 0;
+        while v.read(0xD) & irq::TIMER2 == 0 {
+            v.tick();
+            t += 1;
+        }
+        assert_eq!(t, 6);
+        v.read(8);
+        ticks(&mut v, 70_000);
         assert_eq!(
-            via.snapshot().flags & irq::CA1,
+            v.read(0xD) & irq::TIMER2,
             0,
-            "rising edge ignored by default"
+            "it wrapped but is not armed again"
         );
-        via.set_ca1(false);
-        assert_ne!(via.snapshot().flags & irq::CA1, 0);
-        via.read(ORA);
-        assert_eq!(via.snapshot().flags & irq::CA1, 0);
     }
 
     #[test]
-    fn ca1_positive_edge_when_pcr_bit0_set() {
-        let mut via = Via::new();
-        via.write(PCR, 0x01);
-        via.set_ca1(true);
-        assert_ne!(via.snapshot().flags & irq::CA1, 0);
-    }
-
-    #[test]
-    fn cb1_edge_polarity_comes_from_pcr_bit4() {
-        let mut via = Via::new();
-        via.set_cb1(true);
-        via.set_cb1(false);
-        assert_ne!(via.snapshot().flags & irq::CB1, 0);
-        via.read(ORB);
-        via.write(PCR, 0x10);
-        via.set_cb1(true);
-        assert_ne!(via.snapshot().flags & irq::CB1, 0);
-    }
-
-    #[test]
-    fn ca2_input_edges_and_independent_mode() {
-        let mut via = Via::new();
-        via.set_ca2(true);
-        via.set_ca2(false); // negative edge
-        assert_ne!(via.snapshot().flags & irq::CA2, 0);
-        via.read(ORA);
-        assert_eq!(
-            via.snapshot().flags & irq::CA2,
-            0,
-            "ORA access clears CA2 flag"
-        );
-        via.write(PCR, 0x02); // independent negative edge
-        via.set_ca2(true);
-        via.set_ca2(false);
-        via.read(ORA);
+    fn timer_2_counts_falling_edges_of_pb6_in_pulse_counting_mode() {
+        let mut v = via();
+        v.write(0xB, ACR_T2_PULSES);
+        v.write(8, 3);
+        v.write(9, 0);
+        ticks(&mut v, 4);
+        let before = v.snapshot().timer2;
+        ticks(&mut v, 50);
+        assert_eq!(v.snapshot().timer2, before, "no pulses, no counting");
+        for _ in 0..5 {
+            v.input_b = 0x00;
+            v.tick();
+            v.input_b = 0x40;
+            v.tick();
+        }
         assert_ne!(
-            via.snapshot().flags & irq::CA2,
+            v.read(0xD) & irq::TIMER2,
             0,
-            "independent: ORA access leaves it"
+            "four pulses took it through zero"
         );
     }
 
     #[test]
-    fn cb2_input_edges() {
-        let mut via = Via::new();
-        via.set_cb2(true);
-        via.set_cb2(false);
-        assert_ne!(via.snapshot().flags & irq::CB2, 0);
-        via.write(ORB, 0);
-        assert_eq!(via.snapshot().flags & irq::CB2, 0);
+    fn the_irq_output_needs_an_enabled_flag_and_follows_it_one_tick_late() {
+        let mut v = via();
+        v.write(0xE, 0x80 | irq::TIMER1);
+        v.write(4, 2);
+        v.write(5, 0);
+        ticks(&mut v, 4);
+        assert_ne!(v.read(0xD) & irq::TIMER1, 0, "the flag is set");
+        assert_eq!(v.read(0xD) & 0x80, 0x80, "and bit 7 shows it at once");
+        assert!(!v.irq(), "but the line follows a tick later");
+        v.tick();
+        assert!(v.irq());
+        v.read(4);
+        assert!(!v.irq_out, "clearing the flag drops the output at once");
     }
 
     #[test]
-    fn ca2_manual_output_modes() {
-        let mut via = Via::new();
-        via.write(PCR, 0x0C);
-        assert!(!via.ca2_output());
-        via.write(PCR, 0x0E);
-        assert!(via.ca2_output());
+    fn disabling_an_interrupt_drops_the_line() {
+        let mut v = via();
+        v.write(0xE, 0x80 | irq::CA1);
+        v.set_ca1(true);
+        ticks(&mut v, 2);
+        v.set_ca1(false);
+        v.write(0xC, 0x01);
+        v.set_ca1(true);
+        ticks(&mut v, 2);
+        assert!(v.irq());
+        v.write(0xE, irq::CA1);
+        v.tick();
+        assert!(!v.irq(), "and the line is down by the next tick");
     }
 
     #[test]
-    fn cb2_manual_output_modes() {
-        let mut via = Via::new();
-        via.write(PCR, 0xC0);
-        assert!(!via.cb2_output());
-        via.write(PCR, 0xE0);
-        assert!(via.cb2_output());
+    fn writing_ier_and_ifr_sets_and_clears_by_bit() {
+        let mut v = via();
+        v.write(0xE, 0x80 | 0x41);
+        assert_eq!(v.read(0xE), 0x80 | 0x41);
+        v.write(0xE, 0x01);
+        assert_eq!(v.read(0xE), 0x80 | 0x40);
+        v.set_cb1(true);
+        v.set_cb1(false);
+        v.write(0xC, 0x00);
+        v.set_cb1(true);
+        v.set_cb1(false);
+        assert_eq!(v.read(0xD) & 0x7F, irq::CB1);
+        v.write(0xD, irq::CB1);
+        assert_eq!(v.read(0xD) & 0x7F, 0);
     }
 
     #[test]
-    fn ca2_handshake_goes_low_on_access_and_high_on_ca1_edge() {
-        let mut via = Via::new();
-        via.write(PCR, 0x08);
-        assert!(via.ca2_output());
-        via.write(ORA, 1);
-        assert!(!via.ca2_output());
-        via.set_ca1(true);
-        via.set_ca1(false);
-        assert!(via.ca2_output());
+    fn ca1_edge_follows_pcr_and_reading_port_a_clears_the_flag() {
+        let mut v = via();
+        v.write(0xC, 0x00); // negative edge
+        v.set_ca1(true);
+        assert_eq!(v.read(0xD) & irq::CA1, 0, "a rising edge is not active");
+        v.set_ca1(false);
+        assert_ne!(v.read(0xD) & irq::CA1, 0);
+        v.read(1);
+        assert_eq!(v.read(0xD) & irq::CA1, 0);
+        v.write(0xC, 0x01); // positive edge
+        v.set_ca1(true);
+        assert_ne!(v.read(0xD) & irq::CA1, 0);
+        v.write(1, 0);
+        assert_eq!(v.read(0xD) & irq::CA1, 0, "writing port A clears it too");
     }
 
     #[test]
-    fn ca2_pulse_mode_is_low_for_one_cycle() {
-        let mut via = Via::new();
-        via.write(PCR, 0x0A);
-        via.write(ORA, 1);
-        assert!(!via.ca2_output());
-        via.tick();
-        assert!(via.ca2_output());
+    fn independent_ca2_interrupts_survive_a_port_a_read() {
+        let mut v = via();
+        v.write(0xC, 0b0010); // CA2 independent, negative edge
+        v.set_ca2(true);
+        v.set_ca2(false);
+        assert_ne!(v.read(0xD) & irq::CA2, 0);
+        v.read(1);
+        assert_ne!(v.read(0xD) & irq::CA2, 0);
+        v.write(0xC, 0b0000); // ordinary input mode
+        v.set_ca2(true);
+        v.set_ca2(false);
+        v.read(1);
+        assert_eq!(v.read(0xD) & irq::CA2, 0);
     }
 
     #[test]
-    fn cb2_handshake_on_orb_write() {
-        let mut via = Via::new();
-        via.write(PCR, 0x80);
-        via.write(ORB, 1);
-        assert!(!via.cb2_output());
-        via.set_cb1(true);
-        via.set_cb1(false);
-        assert!(via.cb2_output());
+    fn ca2_handshake_goes_low_on_port_a_access_and_high_on_ca1() {
+        let mut v = via();
+        v.write(0xC, 0b1000); // CA2 handshake, CA1 negative
+        assert!(v.ca2_output());
+        v.write(1, 0x12);
+        assert!(!v.ca2_output());
+        v.set_ca1(true);
+        v.set_ca1(false);
+        assert!(v.ca2_output());
     }
 
     #[test]
-    fn input_latching_holds_port_a_at_the_ca1_edge() {
-        let mut via = Via::new();
-        via.write(ACR, 0x01);
-        via.input_a = 0x12;
-        via.set_ca1(true);
-        via.set_ca1(false);
-        via.input_a = 0x34;
-        assert_eq!(via.read(ORA), 0x12);
+    fn ca2_pulse_mode_lasts_one_tick_and_manual_modes_hold_a_level() {
+        let mut v = via();
+        v.write(0xC, 0b1010);
+        v.read(1);
+        assert!(!v.ca2_output());
+        v.tick();
+        assert!(v.ca2_output());
+        v.write(0xC, 0b1100);
+        assert!(!v.ca2_output());
+        v.write(0xC, 0b1110);
+        assert!(v.ca2_output());
     }
 
     #[test]
-    fn input_latching_holds_port_b() {
-        let mut via = Via::new();
-        via.write(ACR, 0x02);
-        via.input_b = 0x56;
-        via.set_cb1(true);
-        via.set_cb1(false);
-        via.input_b = 0x78;
-        assert_eq!(via.read(ORB), 0x56);
+    fn port_a_latching_holds_the_pins_from_the_ca1_edge() {
+        let mut v = via();
+        v.write(0xB, ACR_LATCH_A);
+        v.write(0xC, 0x01);
+        v.input_a = 0x11;
+        v.set_ca1(true);
+        v.input_a = 0x22;
+        assert_eq!(v.read(1), 0x11);
+        v.set_ca1(false);
+        v.set_ca1(true);
+        assert_eq!(v.read(1), 0x22);
     }
 
     #[test]
-    fn shift_out_under_phi2_takes_eight_shifts_of_two_cycles() {
-        let mut via = Via::new();
-        via.write(ACR, 0b0001_1000); // mode 6: shift out under phi2
-        via.write(SR, 0xA5);
-        run(&mut via, 15);
-        assert_eq!(via.snapshot().flags & irq::SHIFT, 0);
-        run(&mut via, 1);
-        assert_ne!(via.snapshot().flags & irq::SHIFT, 0);
-    }
-
-    #[test]
-    fn shift_in_collects_cb2_bits() {
-        let mut via = Via::new();
-        via.write(ACR, 0b0000_1000); // mode 2: shift in under phi2
-        via.read(SR);
-        via.set_cb2(true);
-        run(&mut via, 16);
-        assert_eq!(via.read(SR), 0xFF);
-    }
-
-    #[test]
-    fn disabling_shift_mode_stops_it() {
-        let mut via = Via::new();
-        via.write(ACR, 0b0001_1000);
-        via.write(SR, 1);
-        via.write(ACR, 0);
-        run(&mut via, 40);
-        assert_eq!(via.snapshot().flags & irq::SHIFT, 0);
-    }
-
-    #[test]
-    fn registers_that_hold_a_byte_read_back() {
-        let mut via = Via::new();
-        for (r, v) in [(DDRA, 0xA5), (DDRB, 0x5A), (ACR, 0x41), (PCR, 0xCE)] {
-            via.write(r, v);
-            assert_eq!(via.read(r), v);
+    fn the_shift_register_shifts_out_through_cb2_and_flags_after_eight_bits() {
+        let mut v = via();
+        v.write(0xB, 0b0001_1000); // shift out under phi2
+        v.write(0xA, 0b1010_0101);
+        let mut seen = Vec::new();
+        for _ in 0..16 {
+            v.tick();
+            seen.push(v.cb2_output());
         }
-    }
-
-    #[test]
-    fn registers_repeat_every_sixteen_addresses() {
-        let mut via = Via::new();
-        via.write(0xFE40 + DDRA, 0x77);
-        assert_eq!(via.read(0xFE50 + DDRA), 0x77);
-    }
-
-    #[test]
-    fn port_a_no_handshake_alias_at_f() {
-        let mut via = Via::new();
-        via.write(DDRA, 0xFF);
-        via.write(0xF, 0x42);
-        assert_eq!(via.read(0xF), 0x42);
-        assert_eq!(via.port_a_output(), 0x42);
-        assert_eq!(via.port_a_direction(), 0xFF);
-    }
-
-    #[test]
-    fn power_on_state() {
-        let mut via = Via::default();
-        let s = via.snapshot();
+        assert_ne!(v.read(0xD) & irq::SHIFT, 0, "eight bits shifted");
+        // Two ticks a bit, the top bit first.
+        assert!(seen[1]);
+        assert!(!seen[3]);
+        assert!(seen[5]);
+        v.read(0xA);
         assert_eq!(
-            (s.direction_a, s.direction_b, s.flags, s.enables),
-            (0, 0, 0, 0)
+            v.read(0xD) & irq::SHIFT,
+            0,
+            "reading the register clears the flag"
         );
-        assert!(!via.irq());
-        assert_eq!(via.read(IER), 0x80);
-        assert_eq!(via.port_b_output(), 0);
-        assert_eq!(via.port_b_direction(), 0);
+    }
+
+    #[test]
+    fn the_shift_register_shifts_in_from_cb2() {
+        let mut v = via();
+        v.write(0xB, 0b0000_1000); // shift in under phi2
+        v.input_b = 0xFF;
+        v.read(0xA);
+        v.set_cb2(true);
+        ticks(&mut v, 16);
+        assert_eq!(v.read(0xA), 0xFF);
+    }
+
+    #[test]
+    fn a_write_to_t1_high_in_the_tick_after_the_flag_does_not_clear_it() {
+        let mut v = via();
+        v.write(4, 3);
+        v.write(5, 0);
+        ticks(&mut v, 5); // the flag is set by the fifth tick
+        assert_ne!(v.read(0xD) & irq::TIMER1, 0);
+        v.write(5, 0x20);
+        assert_ne!(v.read(0xD) & irq::TIMER1, 0, "too late to clear");
+        v.tick();
+        v.write(5, 0x20);
+        assert_eq!(v.read(0xD) & irq::TIMER1, 0, "a tick later it clears");
+    }
+
+    #[test]
+    fn the_interrupt_the_cpu_saw_as_its_access_began_stays_for_that_instruction() {
+        let mut v = via();
+        v.write(0xE, 0x80 | irq::TIMER1);
+        v.write(4, 1);
+        v.write(5, 0);
+        ticks(&mut v, 4);
+        assert!(v.irq());
+        v.read(4); // the access that clears it
+        assert!(
+            v.irq(),
+            "still reported for the instruction that was already under way"
+        );
+        v.tick();
+        assert!(!v.irq());
     }
 }

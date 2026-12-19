@@ -1,6 +1,6 @@
 # bbc-rs: notes for Claude
 
-Cycle-accurate BBC Micro Model B emulator, headless-first. Licence MIT OR Apache-2.0 (see decisions D1: some files came from `~/atom-rs`, which is GPL-2.0-only).
+Cycle-accurate BBC Micro Model B emulator, headless-first. Licence MIT OR Apache-2.0. The files that began as copies from `~/atom-rs` (GPL-2.0-only) were rewritten from specifications (decisions D1); never copy code from `~/atom-rs`, `~/electron-rs` or jsbeeb.
 CPU is `m6502` (crates.io; local `~/m6502`), never put CPU code here. Layering: `ui` -> `machine` -> `m6502`.
 Plan: `plan.md`. Decisions: `docs/decisions.md`. Unverified facts: `docs/verify.md`. Open work: `docs/todo.md`.
 

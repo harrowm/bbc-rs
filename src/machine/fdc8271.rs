@@ -1,473 +1,159 @@
-//! The Intel 8271 floppy disk controller, as fitted to the Atom's disk
-//! interface at `0A00`.
+//! The Intel 8271 floppy disc controller of the BBC Micro Model B, with up to two single density drives.
 //!
-//! ## How the CPU talks to it
+//! The CPU sees five things at `FE80`-`FE84`:
 //!
-//! | Address | Read | Write |
-//! |---------|------|-------|
-//! | `0A00` | status | command (and drive select) |
-//! | `0A01` | result | parameter |
-//! | `0A02` | | reset (bit 0) |
-//! | `0A04` | data | data |
+//! | address | read             | write                       |
+//! |---------|------------------|-----------------------------|
+//! | `FE80`  | status           | command                     |
+//! | `FE81`  | result           | parameter                   |
+//! | `FE82`  | -                | reset (bit 0 holds it)      |
+//! | `FE84`  | data             | data                        |
 //!
-//! The CPU writes a command, then its parameters (how many depends on the
-//! command). The chip then does the work and either gives a *result* (a one
-//! byte completion code) or, for sector reads and writes, moves the data a
-//! byte at a time, raising an NMI for each byte. The CPU's NMI handler
-//! reads or writes the data register. After the last byte, another NMI says
-//! "done" and the result register holds 0 if all went well.
+//! **Status** bits: 7 command busy, 6 command register full, 5 parameter register full, 4 result register
+//! full, 3 interrupt (INT), 2 non-DMA data request (NDRQ). The BBC wires INT to the 6502's NMI, so every
+//! byte of a sector transfer and the end of every command raise an NMI; reading the data or the result
+//! register lowers it again.
 //!
-//! ## What is simplified
+//! **Commands** are written with the drive in bits 7-6 (`01` drive 0, `10` drive 1) and the operation in
+//! bits 5-0, followed by the operation's parameters. Everything the Disc Filing System uses is here:
+//! read, write and verify data, read ID, format, seek, read drive status, specify, and the special
+//! registers. Scan commands are recognised and refused.
 //!
-//! Disk rotation is not modelled: a sector starts a fixed time after the head
-//! arrives, and bytes then flow at the real single-density rate of one every
-//! 64 cycles. Seeks take a fixed time per track. CRC errors cannot happen.
+//! **Time.** The chip runs at 1 MHz and is ticked at that rate. The disc turns at 300 rpm (200,000 ticks a
+//! revolution) and a track holds ten 256 byte sectors, one every 20,000 ticks, with the data of a sector
+//! arriving a byte every 64 ticks (64 us, 125 kbit/s). Finding a sector therefore costs the wait for it to
+//! come round, and a multi-sector transfer of consecutive sectors streams at full speed, as on the real
+//! machine. Head movement costs the specified step rate and settle time.
+//!
+//! Reference: Intel 8271 data sheet, as summarised in the BBC Micro Advanced User Guide (the disc filing
+//! chapter) and the Acorn DFS manuals.
 
 use serde::{Deserialize, Serialize};
 
 use super::disk::{DiskImage, SECTOR_SIZE, SECTORS_PER_TRACK};
 
-/// One byte every 64 us: single density (FM) at 125 kbit/s.
-const BYTE_CYCLES: u32 = 64;
-const COMMAND_START_CYCLES: u32 = 1_000;
-const SEEK_CYCLES_PER_TRACK: u32 = 3_000;
-const SECTOR_START_CYCLES: u32 = 800;
-const SECTOR_END_CYCLES: u32 = 200;
+/// Ticks (1 MHz) for the disc to turn once.
+const REVOLUTION: u32 = 200_000;
+/// Ticks one sector occupies on the track.
+const SLOT: u32 = REVOLUTION / SECTORS_PER_TRACK as u32;
+/// Ticks from the start of a sector (its ID field) to its first data byte.
+const DATA_OFFSET: u32 = 44 * BYTE_TICKS;
+/// Ticks per data byte.
+const BYTE_TICKS: u32 = 64;
+/// Ticks the chip takes to start a command.
+const START_TICKS: u32 = 100;
+/// Revolutions the chip searches for a sector before giving up.
+const SEARCH_REVOLUTIONS: u32 = 2;
+/// What a formatted sector is filled with.
+const FORMAT_FILL: u8 = 0xE5;
 
 /// Status register bits.
 mod status {
     pub const BUSY: u8 = 0x80;
-    pub const RESULT_READY: u8 = 0x10;
-    pub const INTERRUPT: u8 = 0x08;
-    pub const DATA_REQUEST: u8 = 0x04;
-    /// Busy, with an interrupt and a data request: "give me / take a byte".
-    pub const BYTE_READY: u8 = BUSY | INTERRUPT | DATA_REQUEST;
-    /// Command finished: result ready and interrupt (the "done" NMI).
-    pub const DONE: u8 = RESULT_READY | INTERRUPT;
+    pub const RESULT_FULL: u8 = 0x10;
+    pub const INT: u8 = 0x08;
+    pub const NDRQ: u8 = 0x04;
 }
 
-/// Result register codes.
-mod result {
+/// Result codes (the "completion" byte).
+mod code {
     pub const OK: u8 = 0x00;
-    pub const DRIVE_NOT_READY: u8 = 0x10;
+    pub const LATE_DATA: u8 = 0x0A;
+    pub const NOT_READY: u8 = 0x10;
     pub const WRITE_PROTECTED: u8 = 0x12;
-    pub const SECTOR_NOT_FOUND: u8 = 0x18;
+    pub const NOT_FOUND: u8 = 0x18;
+    pub const UNSUPPORTED: u8 = 0x1E;
 }
 
-/// Commands this controller understands (the low 6 bits of the command byte).
-mod command {
-    pub const WRITE_DATA: u8 = 0x0B;
-    pub const READ_DATA: u8 = 0x13;
+/// Operations (the low six bits of a command).
+mod op {
+    pub const SCAN: u8 = 0x00;
+    pub const SCAN_DELETED: u8 = 0x04;
+    pub const WRITE: u8 = 0x0B;
+    pub const WRITE_DELETED: u8 = 0x0F;
+    pub const READ: u8 = 0x13;
+    pub const READ_DELETED: u8 = 0x17;
     pub const READ_ID: u8 = 0x1B;
     pub const VERIFY: u8 = 0x1F;
     pub const FORMAT: u8 = 0x23;
     pub const SEEK: u8 = 0x29;
-    pub const READ_DRIVE_STATUS: u8 = 0x2C;
+    pub const DRIVE_STATUS: u8 = 0x2C;
     pub const SPECIFY: u8 = 0x35;
     pub const WRITE_SPECIAL: u8 = 0x3A;
     pub const READ_SPECIAL: u8 = 0x3D;
 }
 
-/// Special registers reached through the "write/read special register" commands.
-mod special {
-    pub const SCAN_COUNT: u8 = 0x06;
-    pub const DRIVE0_TRACK: u8 = 0x12;
+/// Special register numbers.
+mod reg {
+    pub const TRACK0: u8 = 0x12;
     pub const MODE: u8 = 0x17;
-    pub const DRIVE1_TRACK: u8 = 0x1A;
-    /// Drive control output; bit 5 selects the disk side.
+    pub const TRACK1: u8 = 0x1A;
+    pub const DRIVE_INPUT: u8 = 0x22;
     pub const DRIVE_OUTPUT: u8 = 0x23;
 }
 
-/// How many parameter bytes each command takes.
-fn parameters_needed(command: u8) -> usize {
-    match command {
-        command::SPECIFY => 4,
-        command::FORMAT => 5,
-        command::WRITE_SPECIAL => 2,
-        command::SEEK | command::READ_SPECIAL => 1,
-        command::READ_DATA | command::WRITE_DATA | command::READ_ID | command::VERIFY => 3,
-        _ => 0,
-    }
+/// Bit of the drive output port that picks the side.
+const OUTPUT_SIDE: u8 = 0x20;
+
+/// What the chip is doing between ticks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum Phase {
+    Idle,
+    /// Counting down to the start of the command proper.
+    Starting,
+    /// Stepping the head towards the wanted track.
+    Seeking,
+    /// Waiting for the wanted sector to come round to its data.
+    Finding,
+    /// Passing data bytes to or from the CPU, one every `BYTE_TICKS`.
+    Transferring,
+    /// Waiting out a revolution (a format) or the search for a missing sector.
+    Spinning,
 }
 
-/// What the controller is waiting to do next (when `countdown` runs out).
+/// A sector operation in progress.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-enum Task {
-    Idle,
-    /// The head is moving to the track in parameter 0.
-    Seeking,
-    /// Bytes of a sector (or ID, or format table) are passing; one per
-    /// `BYTE_CYCLES`. For reads `buffer` is the data being delivered; for
-    /// writes and formats it fills up with what the CPU supplies.
-    Transfer {
-        buffer: Vec<u8>,
-        index: usize,
-    },
-    /// A sector is done; go on to the next, or finish.
-    SectorEnd,
+struct Job {
+    op: u8,
+    drive: usize,
+    /// The track the command asked for.
+    track: u8,
+    /// The next sector to handle, and how many are left including it.
+    sector: u8,
+    left: u8,
+    /// Bytes moved so far in this sector (or ID, when reading IDs; bytes of the current ID, in a format).
+    done: usize,
+    buffer: Vec<u8>,
+    /// A byte has been requested from the CPU, or offered to it, and must be taken by the next byte time.
+    pending: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Fdc8271 {
+    pub drives: [Option<DiskImage>; 2],
     status: u8,
     result: u8,
     data: u8,
-    /// Has the CPU written the data register since we last took it?
-    data_written: bool,
+    reset_held: bool,
 
     command: u8,
-    params: [u8; 5],
-    param_count: usize,
-    params_needed: usize,
-    /// Which drive the command selected (0 or 1).
-    drive: usize,
-    /// Drive-select bits from the command byte (bit 0 = drive 0, bit 1 = drive 1).
-    drive_select: u8,
-    /// Where the controller believes each drive's head is.
-    track: [u8; 2],
+    params: Vec<u8>,
+    wanted: usize,
+
+    phase: Phase,
+    timer: u32,
+    /// Where the disc is in its turn, in ticks since the index hole.
+    angle: u32,
+    job: Option<Job>,
+
+    /// The controller's own idea of where each head is, and where each head really is.
+    track_register: [u8; 2],
+    head: [u8; 2],
+    mode: u8,
     drive_output: u8,
-
-    sector: u8,
-    sectors_left: u8,
-    task: Task,
-    countdown: u32,
-
-    pub drives: [Option<DiskImage>; 2],
-}
-
-impl Fdc8271 {
-    pub fn new() -> Self {
-        Fdc8271 {
-            status: 0,
-            result: 0,
-            data: 0,
-            data_written: false,
-            command: 0xFF,
-            params: [0; 5],
-            param_count: 0,
-            params_needed: 0,
-            drive: 0,
-            drive_select: 0,
-            track: [0; 2],
-            drive_output: 0,
-            sector: 0,
-            sectors_left: 0,
-            task: Task::Idle,
-            countdown: 0,
-            drives: [None, None],
-        }
-    }
-
-    /// The RESET line (also reached by writing the reset register): stops any
-    /// command. The disks stay in the drives.
-    pub fn reset(&mut self) {
-        let drives = std::mem::take(&mut self.drives);
-        *self = Fdc8271::new();
-        self.drives = drives;
-    }
-
-    /// The NMI output: asserted while the interrupt bit of the status is set.
-    pub fn nmi_asserted(&self) -> bool {
-        self.status & status::INTERRUPT != 0
-    }
-
-    /// Advance one CPU cycle.
-    pub fn tick(&mut self) {
-        if self.countdown == 0 {
-            return;
-        }
-        self.countdown -= 1;
-        if self.countdown == 0 {
-            self.advance();
-        }
-    }
-
-    // ---- Registers ----------------------------------------------------------
-
-    pub fn read(&mut self, addr: u16) -> u8 {
-        match addr & 7 {
-            0 => self.status,
-            1 => {
-                self.status &= !(status::RESULT_READY | status::INTERRUPT);
-                std::mem::take(&mut self.result)
-            }
-            4 => {
-                self.status &= !(status::INTERRUPT | status::DATA_REQUEST);
-                self.data
-            }
-            _ => 0,
-        }
-    }
-
-    pub fn write(&mut self, addr: u16, value: u8) {
-        match addr & 7 {
-            0 => self.start_command(value),
-            1 => self.add_parameter(value),
-            2 => {
-                if value & 1 != 0 {
-                    self.reset();
-                }
-            }
-            4 => {
-                self.data = value;
-                self.data_written = true;
-                self.status &= !(status::INTERRUPT | status::DATA_REQUEST);
-            }
-            _ => {}
-        }
-    }
-
-    fn start_command(&mut self, value: u8) {
-        if self.status & status::BUSY != 0 {
-            return; // ignored while a command is running
-        }
-        self.command = match value & 0x3F {
-            0x17 => command::READ_DATA, // "read data and deleted data"
-            other => other,
-        };
-        self.drive_select = value >> 6;
-        self.drive = if value & 0x80 != 0 { 1 } else { 0 };
-        self.param_count = 0;
-        self.params_needed = parameters_needed(self.command);
-        self.status = status::BUSY;
-
-        if self.params_needed == 0 {
-            if self.command == command::READ_DRIVE_STATUS {
-                let track0 = if self.track[self.drive] == 0 { 0x02 } else { 0 };
-                let ready = |bit: u8, drive: usize| {
-                    if self.drive_select & bit != 0 && self.drives[drive].is_some() {
-                        bit_for(drive)
-                    } else {
-                        0
-                    }
-                };
-                self.result = 0x80 | 0x08 | track0 | ready(1, 0) | ready(2, 1);
-                self.status = status::RESULT_READY;
-            } else {
-                self.fail_with(result::DRIVE_NOT_READY, status::RESULT_READY);
-            }
-        }
-    }
-
-    fn add_parameter(&mut self, value: u8) {
-        if self.param_count < self.params.len() {
-            self.params[self.param_count] = value;
-            self.param_count += 1;
-        }
-        if self.param_count == self.params_needed {
-            self.run_command();
-        }
-    }
-
-    // ---- Commands -----------------------------------------------------------
-
-    fn run_command(&mut self) {
-        let p = self.params;
-        match self.command {
-            command::SPECIFY => self.status = 0,
-            command::WRITE_SPECIAL => {
-                self.status = 0;
-                match p[0] {
-                    special::DRIVE0_TRACK => self.track[0] = p[1],
-                    special::DRIVE1_TRACK => self.track[1] = p[1],
-                    special::DRIVE_OUTPUT => self.drive_output = p[1],
-                    special::MODE => {}
-                    _ => self.fail_with(result::SECTOR_NOT_FOUND, status::DONE),
-                }
-            }
-            command::READ_SPECIAL => {
-                self.status = status::RESULT_READY;
-                self.result = match p[0] {
-                    special::SCAN_COUNT => 0,
-                    special::DRIVE0_TRACK => self.track[0],
-                    special::DRIVE1_TRACK => self.track[1],
-                    special::DRIVE_OUTPUT => self.drive_output,
-                    _ => {
-                        self.fail_with(result::SECTOR_NOT_FOUND, status::DONE);
-                        return;
-                    }
-                };
-            }
-            command::SEEK => self.begin_seek(),
-            command::READ_DATA
-            | command::WRITE_DATA
-            | command::VERIFY
-            | command::READ_ID
-            | command::FORMAT => {
-                if self.drives[self.drive].is_none() {
-                    self.fail_with(result::DRIVE_NOT_READY, status::DONE);
-                    return;
-                }
-                self.sector = p[1];
-                self.sectors_left = (p[2] & 31).max(1);
-                self.begin_seek();
-            }
-            _ => self.fail_with(result::SECTOR_NOT_FOUND, status::DONE),
-        }
-    }
-
-    fn begin_seek(&mut self) {
-        let distance = self.params[0].abs_diff(self.track[self.drive]) as u32;
-        self.task = Task::Seeking;
-        self.countdown = COMMAND_START_CYCLES + distance * SEEK_CYCLES_PER_TRACK;
-    }
-
-    /// The side of the disk the drive is set to read (bit 5 of the drive output).
-    fn side(&self) -> u8 {
-        (self.drive_output >> 5) & 1
-    }
-
-    fn finish_ok(&mut self) {
-        self.fail_with(result::OK, status::DONE);
-    }
-
-    /// End the command with a result code (0 means success).
-    fn fail_with(&mut self, code: u8, new_status: u8) {
-        self.result = code;
-        self.status = new_status;
-        self.task = Task::Idle;
-        self.countdown = 0;
-    }
-
-    // ---- The state machine ----------------------------------------------------
-
-    fn advance(&mut self) {
-        match std::mem::replace(&mut self.task, Task::Idle) {
-            Task::Idle => {}
-            Task::Seeking => {
-                self.track[self.drive] = self.params[0];
-                if self.command == command::SEEK {
-                    self.finish_ok();
-                } else {
-                    self.begin_sector();
-                }
-            }
-            Task::Transfer { buffer, index } => self.transfer_byte(buffer, index),
-            Task::SectorEnd => {
-                self.sectors_left -= 1;
-                if self.sectors_left == 0 {
-                    self.finish_ok();
-                } else {
-                    self.sector += 1;
-                    self.begin_sector();
-                }
-            }
-        }
-    }
-
-    /// Start working on `self.sector` of the current track.
-    fn begin_sector(&mut self) {
-        let (track, side, sector) = (self.params[0], self.side(), self.sector);
-        let Some(disk) = &self.drives[self.drive] else {
-            return self.fail_with(result::DRIVE_NOT_READY, status::DONE);
-        };
-
-        let buffer = match self.command {
-            command::READ_DATA | command::VERIFY => match disk.read_sector(track, side, sector) {
-                Some(bytes) => bytes.to_vec(),
-                None => return self.fail_with(result::SECTOR_NOT_FOUND, status::DONE),
-            },
-            command::READ_ID => {
-                if disk.read_sector(track, side, sector).is_none() {
-                    return self.fail_with(result::SECTOR_NOT_FOUND, status::DONE);
-                }
-                // The sector's ID field: track, side, sector, size code (1 = 256 bytes).
-                vec![track, side, sector, 1]
-            }
-            command::WRITE_DATA => {
-                if disk.write_protected {
-                    return self.fail_with(result::WRITE_PROTECTED, status::DONE);
-                }
-                self.request_byte();
-                vec![0; SECTOR_SIZE]
-            }
-            command::FORMAT => {
-                if disk.write_protected {
-                    return self.fail_with(result::WRITE_PROTECTED, status::DONE);
-                }
-                // The CPU supplies the 4-byte ID of every sector on the track.
-                self.request_byte();
-                vec![0; 4 * self.sectors_left as usize]
-            }
-            _ => return self.fail_with(result::SECTOR_NOT_FOUND, status::DONE),
-        };
-        self.task = Task::Transfer { buffer, index: 0 };
-        self.countdown = SECTOR_START_CYCLES;
-    }
-
-    /// One byte time has passed.
-    fn transfer_byte(&mut self, mut buffer: Vec<u8>, mut index: usize) {
-        let reading = matches!(
-            self.command,
-            command::READ_DATA | command::VERIFY | command::READ_ID
-        );
-        if reading {
-            self.data = buffer[index];
-            // Verify checks the data is readable but does not hand it over.
-            if self.command != command::VERIFY {
-                self.status = status::BYTE_READY;
-            }
-            self.result = 0;
-        } else {
-            // Take the byte the CPU supplied (or repeat the last one if it was late).
-            buffer[index] = self.data;
-            self.data_written = false;
-        }
-        index += 1;
-
-        if index < buffer.len() {
-            if !reading {
-                self.request_byte();
-            }
-            self.task = Task::Transfer { buffer, index };
-            self.countdown = BYTE_CYCLES;
-            return;
-        }
-
-        // The last byte of this sector.
-        match self.command {
-            command::WRITE_DATA => {
-                let (track, side, sector) = (self.params[0], self.side(), self.sector);
-                if let Some(disk) = &mut self.drives[self.drive] {
-                    disk.write_sector(track, side, sector, &buffer);
-                }
-            }
-            command::FORMAT => {
-                let (track, side) = (self.params[0], self.side());
-                if let Some(disk) = &mut self.drives[self.drive] {
-                    disk.format_track(track, side, 0xE5);
-                }
-                self.sectors_left = 1; // the whole track is done in one go
-            }
-            _ => {}
-        }
-        self.task = Task::SectorEnd;
-        self.countdown = SECTOR_END_CYCLES;
-    }
-
-    /// Ask the CPU (by NMI) to supply the next byte.
-    fn request_byte(&mut self) {
-        self.status = status::BYTE_READY;
-        self.result = 0;
-    }
-
-    /// Is a command running? (Used by the debugger display.)
-    pub fn is_busy(&self) -> bool {
-        self.status & status::BUSY != 0
-    }
-
-    pub fn status_byte(&self) -> u8 {
-        self.status
-    }
-
-    pub fn current_track(&self, drive: usize) -> u8 {
-        self.track[drive]
-    }
-}
-
-/// The ready bit in the drive status result for drive 0 (0x04) or 1 (0x40).
-fn bit_for(drive: usize) -> u8 {
-    if drive == 0 { 0x04 } else { 0x40 }
+    /// Step rate and head settle time, in ticks per step and ticks.
+    step_ticks: u32,
+    settle_ticks: u32,
 }
 
 impl Default for Fdc8271 {
@@ -476,552 +162,862 @@ impl Default for Fdc8271 {
     }
 }
 
-/// Sectors per track, re-exported for the front end.
-pub const SECTORS: usize = SECTORS_PER_TRACK;
+/// How many parameters a command takes.
+fn parameter_count(operation: u8) -> usize {
+    match operation {
+        op::SCAN | op::SCAN_DELETED => 5,
+        op::WRITE | op::WRITE_DELETED | op::READ | op::READ_DELETED | op::VERIFY | op::READ_ID => 3,
+        op::FORMAT => 5,
+        op::SEEK | op::READ_SPECIAL => 1,
+        op::SPECIFY => 4,
+        op::WRITE_SPECIAL => 2,
+        _ => 0,
+    }
+}
+
+impl Fdc8271 {
+    pub fn new() -> Self {
+        Fdc8271 {
+            drives: [None, None],
+            status: 0,
+            result: 0,
+            data: 0,
+            reset_held: false,
+            command: 0,
+            params: Vec::new(),
+            wanted: 0,
+            phase: Phase::Idle,
+            timer: 0,
+            angle: 0,
+            job: None,
+            track_register: [0; 2],
+            head: [0; 2],
+            mode: 0,
+            drive_output: 0,
+            step_ticks: 6_000,
+            settle_ticks: 20_000,
+        }
+    }
+
+    /// The reset pin: forget the command in progress and the controller's registers. The discs stay.
+    pub fn reset(&mut self) {
+        let drives = std::mem::take(&mut self.drives);
+        let (head, angle) = (self.head, self.angle);
+        *self = Fdc8271::new();
+        self.drives = drives;
+        self.head = head;
+        self.angle = angle;
+    }
+
+    /// Is the NMI line low (the INT output high)?
+    pub fn nmi_asserted(&self) -> bool {
+        self.status & status::INT != 0
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.status & status::BUSY != 0
+    }
+
+    pub fn status_byte(&self) -> u8 {
+        self.status
+    }
+
+    /// Which track a drive's head is over.
+    pub fn current_track(&self, drive: usize) -> u8 {
+        self.head[drive & 1]
+    }
+
+    // ---- The CPU's side ----------------------------------------------------------------------
+
+    pub fn read(&mut self, addr: u16) -> u8 {
+        match addr & 7 {
+            0 => self.status,
+            1 => {
+                self.status &= !(status::RESULT_FULL | status::INT);
+                self.result
+            }
+            4..=7 => {
+                self.status &= !(status::NDRQ | status::INT);
+                self.data
+            }
+            _ => 0xFF,
+        }
+    }
+
+    pub fn write(&mut self, addr: u16, value: u8) {
+        match addr & 7 {
+            0 => self.write_command(value),
+            1 => self.write_parameter(value),
+            2 => {
+                let hold = value & 1 != 0;
+                if hold && !self.reset_held {
+                    self.reset();
+                }
+                self.reset_held = hold;
+            }
+            4..=7 => {
+                self.data = value;
+                self.status &= !(status::NDRQ | status::INT);
+            }
+            _ => {}
+        }
+    }
+
+    fn write_command(&mut self, value: u8) {
+        if self.reset_held || self.is_busy() {
+            return;
+        }
+        self.command = value;
+        self.params.clear();
+        self.wanted = parameter_count(value & 0x3F);
+        self.status = (self.status & !(status::RESULT_FULL | status::INT)) | status::BUSY;
+        if self.wanted == 0 {
+            self.begin();
+        }
+    }
+
+    fn write_parameter(&mut self, value: u8) {
+        if !self.is_busy() || self.params.len() >= self.wanted || self.phase != Phase::Idle {
+            return;
+        }
+        self.params.push(value);
+        if self.params.len() == self.wanted {
+            self.begin();
+        }
+    }
+
+    // ---- Starting commands -------------------------------------------------------------------
+
+    /// The drive a command selected, if it chose one.
+    fn selected(&self) -> Option<usize> {
+        match self.command >> 6 {
+            1 => Some(0),
+            2 => Some(1),
+            _ => None,
+        }
+    }
+
+    fn ready(&self, drive: usize) -> bool {
+        self.drives[drive].is_some()
+    }
+
+    fn side(&self) -> u8 {
+        u8::from(self.drive_output & OUTPUT_SIDE != 0)
+    }
+
+    /// Finish the command: the result code goes in the result register and INT is raised.
+    fn finish(&mut self, code: u8) {
+        self.result = code;
+        self.status =
+            (self.status & !(status::BUSY | status::NDRQ)) | status::RESULT_FULL | status::INT;
+        self.phase = Phase::Idle;
+        self.job = None;
+    }
+
+    /// Finish a command whose result is only read back, without an interrupt.
+    fn finish_quietly(&mut self, value: u8) {
+        self.result = value;
+        self.status =
+            (self.status & !(status::BUSY | status::NDRQ | status::INT)) | status::RESULT_FULL;
+        self.phase = Phase::Idle;
+    }
+
+    fn finish_silently(&mut self) {
+        self.status &= !(status::BUSY | status::NDRQ | status::INT);
+        self.phase = Phase::Idle;
+    }
+
+    fn begin(&mut self) {
+        let operation = self.command & 0x3F;
+        let p = self.params.clone();
+        match operation {
+            op::DRIVE_STATUS => {
+                let value = self.drive_status();
+                self.finish_quietly(value);
+            }
+            op::SPECIFY => {
+                match p[0] {
+                    0x0D => {
+                        self.step_ticks = u32::from(p[1]) * 2_000;
+                        self.settle_ticks = u32::from(p[2]) * 2_000;
+                    }
+                    0x10 => self.track_register[0] = p[3],
+                    0x18 => self.track_register[1] = p[3],
+                    _ => {}
+                }
+                self.finish_silently();
+            }
+            op::WRITE_SPECIAL => {
+                self.write_special(p[0], p[1]);
+                self.finish_silently();
+            }
+            op::READ_SPECIAL => {
+                let value = self.read_special(p[0]);
+                self.finish_quietly(value);
+            }
+            op::SCAN | op::SCAN_DELETED => self.finish(code::UNSUPPORTED),
+            op::SEEK
+            | op::READ
+            | op::READ_DELETED
+            | op::VERIFY
+            | op::WRITE
+            | op::WRITE_DELETED
+            | op::READ_ID
+            | op::FORMAT => self.begin_disc_command(operation, &p),
+            _ => self.finish(code::UNSUPPORTED),
+        }
+    }
+
+    fn begin_disc_command(&mut self, operation: u8, p: &[u8]) {
+        let Some(drive) = self.selected() else {
+            return self.finish(code::NOT_READY);
+        };
+        // The chip drives the select lines itself, and leaves the other output bits alone.
+        self.drive_output = (self.drive_output & 0x3F) | (self.command & 0xC0);
+        if !self.ready(drive) {
+            return self.finish(code::NOT_READY);
+        }
+        let writing = matches!(operation, op::WRITE | op::WRITE_DELETED | op::FORMAT);
+        if writing
+            && self.drives[drive]
+                .as_ref()
+                .is_some_and(|d| d.write_protected)
+        {
+            return self.finish(code::WRITE_PROTECTED);
+        }
+        let (sector, left) = match operation {
+            op::SEEK => (0, 0),
+            op::FORMAT => (0, p[2] & 0x1F),
+            op::READ_ID => (0, p[2] & 0x1F),
+            _ => {
+                if p[2] >> 5 != 1 {
+                    return self.finish(code::UNSUPPORTED); // only 256 byte sectors are modelled
+                }
+                (p[1], p[2] & 0x1F)
+            }
+        };
+        self.job = Some(Job {
+            op: operation,
+            drive,
+            track: p[0],
+            sector,
+            left,
+            done: 0,
+            buffer: Vec::new(),
+            pending: false,
+        });
+        self.phase = Phase::Starting;
+        self.timer = START_TICKS;
+    }
+
+    fn drive_status(&self) -> u8 {
+        let mut value = 0;
+        if self.ready(0) {
+            value |= 0x04;
+        }
+        if self.ready(1) {
+            value |= 0x40;
+        }
+        if let Some(d) = self.selected() {
+            if self.head[d] == 0 {
+                value |= 0x08;
+            }
+            if self.drives[d]
+                .as_ref()
+                .is_some_and(|disc| disc.write_protected)
+            {
+                value |= 0x10;
+            }
+        }
+        value
+    }
+
+    fn write_special(&mut self, register: u8, value: u8) {
+        match register {
+            reg::TRACK0 => self.track_register[0] = value,
+            reg::TRACK1 => self.track_register[1] = value,
+            reg::MODE => self.mode = value,
+            reg::DRIVE_OUTPUT => self.drive_output = value,
+            _ => {}
+        }
+    }
+
+    fn read_special(&self, register: u8) -> u8 {
+        match register {
+            reg::TRACK0 => self.track_register[0],
+            reg::TRACK1 => self.track_register[1],
+            reg::MODE => self.mode,
+            reg::DRIVE_OUTPUT => self.drive_output,
+            reg::DRIVE_INPUT => self.drive_status(),
+            _ => 0xFF,
+        }
+    }
+
+    // ---- Time --------------------------------------------------------------------------------
+
+    /// One 1 MHz tick.
+    pub fn tick(&mut self) {
+        self.angle += 1;
+        if self.angle == REVOLUTION {
+            self.angle = 0;
+        }
+        if self.phase == Phase::Idle || self.timer == 0 {
+            return;
+        }
+        self.timer -= 1;
+        if self.timer == 0 {
+            self.advance();
+        }
+    }
+
+    /// Ticks until a sector's data begins passing under the head.
+    fn wait_for_data(&self, sector: u8) -> u32 {
+        let start = u32::from(sector) * SLOT + DATA_OFFSET;
+        (start + REVOLUTION - self.angle) % REVOLUTION
+    }
+
+    fn advance(&mut self) {
+        match self.phase {
+            Phase::Idle => {}
+            Phase::Starting => self.after_start(),
+            Phase::Seeking => self.after_seek(),
+            Phase::Finding => self.after_found(),
+            Phase::Transferring => self.transfer_byte(),
+            Phase::Spinning => self.after_spin(),
+        }
+    }
+
+    fn job(&mut self) -> &mut Job {
+        self.job.as_mut().expect("a disc command is running")
+    }
+
+    fn after_start(&mut self) {
+        let (drive, track) = {
+            let j = self.job();
+            (j.drive, j.track)
+        };
+        let steps = u32::from(self.track_register[drive].abs_diff(track));
+        // Seeking to track 0 recalibrates: the head steps until it reaches the stop.
+        let steps = if track == 0 && self.head[drive] > 0 {
+            steps.max(u32::from(self.head[drive]))
+        } else {
+            steps
+        };
+        if steps == 0 {
+            return self.after_seek();
+        }
+        self.phase = Phase::Seeking;
+        self.timer = steps * self.step_ticks + self.settle_ticks;
+    }
+
+    fn after_seek(&mut self) {
+        let (drive, track, operation) = {
+            let j = self.job();
+            (j.drive, j.track, j.op)
+        };
+        let tracks = self.drives[drive].as_ref().map_or(0, |d| d.tracks);
+        self.head[drive] = if track == 0 {
+            0
+        } else {
+            track.min(tracks.saturating_sub(1))
+        };
+        self.track_register[drive] = track;
+        match operation {
+            op::SEEK => self.finish(code::OK),
+            op::FORMAT => {
+                // Formatting starts at the index hole.
+                self.phase = Phase::Spinning;
+                self.timer = (REVOLUTION - self.angle).max(1);
+            }
+            op::READ_ID => self.find_next_id(),
+            _ => self.find_sector(),
+        }
+    }
+
+    /// Does the sector the job wants exist on the track the head is on?
+    fn sector_present(&self, drive: usize, sector: u8) -> bool {
+        let Some(disc) = self.drives[drive].as_ref() else {
+            return false;
+        };
+        let j = self.job.as_ref().expect("a job");
+        // The IDs on the disc record the track they were formatted on, which is where they physically are.
+        self.head[drive] == j.track
+            && disc
+                .read_sector(self.head[drive], self.side(), sector)
+                .is_some()
+    }
+
+    fn find_sector(&mut self) {
+        let (drive, sector) = {
+            let j = self.job();
+            (j.drive, j.sector)
+        };
+        if self.sector_present(drive, sector) {
+            self.phase = Phase::Finding;
+            self.timer = self.wait_for_data(sector).max(1);
+        } else {
+            self.phase = Phase::Spinning;
+            self.timer = SEARCH_REVOLUTIONS * REVOLUTION;
+        }
+    }
+
+    fn find_next_id(&mut self) {
+        // The next ID field to pass under the head.
+        let next = (self.angle / SLOT + 1) % SECTORS_PER_TRACK as u32;
+        let wait = (next * SLOT + REVOLUTION - self.angle) % REVOLUTION;
+        let drive = self.job().drive;
+        let (track, side) = (self.head[drive], self.side());
+        let j = self.job();
+        j.sector = next as u8;
+        j.buffer = vec![track, side, next as u8, 1];
+        j.done = 0;
+        self.phase = Phase::Finding;
+        self.timer = wait.max(1) + 7 * BYTE_TICKS;
+    }
+
+    fn after_spin(&mut self) {
+        let operation = self.job().op;
+        if operation == op::FORMAT {
+            // A revolution has gone by: ask for the ID of each sector, one per slot.
+            self.phase = Phase::Transferring;
+            let j = self.job();
+            (j.done, j.sector, j.pending) = (0, 0, false);
+            self.transfer_byte();
+        } else {
+            self.finish(code::NOT_FOUND);
+        }
+    }
+
+    fn after_found(&mut self) {
+        self.job().done = 0;
+        self.job().pending = false;
+        let operation = self.job().op;
+        match operation {
+            op::READ | op::READ_DELETED => {
+                let (drive, sector) = {
+                    let j = self.job();
+                    (j.drive, j.sector)
+                };
+                let side = self.side();
+                let track = self.head[drive];
+                let bytes = self.drives[drive]
+                    .as_ref()
+                    .and_then(|d| d.read_sector(track, side, sector))
+                    .map(<[u8]>::to_vec)
+                    .unwrap_or_default();
+                self.job().buffer = bytes;
+            }
+            op::WRITE | op::WRITE_DELETED => self.job().buffer = vec![0; SECTOR_SIZE],
+            op::VERIFY => self.job().buffer = vec![0; SECTOR_SIZE],
+            _ => {}
+        }
+        self.phase = Phase::Transferring;
+        // The first byte is ready (or wanted) straight away.
+        self.transfer_byte();
+    }
+
+    /// One data byte time has come round.
+    fn transfer_byte(&mut self) {
+        let untaken = self.status & status::NDRQ != 0;
+        let operation = self.job().op;
+        match operation {
+            op::READ | op::READ_DELETED | op::READ_ID => {
+                if self.job().pending && untaken {
+                    return self.finish(code::LATE_DATA); // the CPU never took the last byte
+                }
+                let data = {
+                    let j = self.job();
+                    if j.done == j.buffer.len() {
+                        return self.end_of_unit();
+                    }
+                    j.done += 1;
+                    j.pending = true;
+                    j.buffer[j.done - 1]
+                };
+                self.data = data;
+                self.request_byte();
+                self.timer = BYTE_TICKS;
+            }
+            op::WRITE | op::WRITE_DELETED => {
+                if self.job().pending {
+                    if untaken {
+                        return self.finish(code::LATE_DATA); // the CPU did not supply the byte in time
+                    }
+                    let byte = self.data;
+                    let j = self.job();
+                    j.buffer[j.done - 1] = byte;
+                    j.pending = false;
+                }
+                if self.job().done == SECTOR_SIZE {
+                    return self.end_of_unit();
+                }
+                let j = self.job();
+                j.done += 1;
+                j.pending = true;
+                self.request_byte();
+                self.timer = BYTE_TICKS;
+            }
+            op::VERIFY => {
+                // Nothing moves, but a verify takes as long as a read.
+                if self.job().done == SECTOR_SIZE {
+                    return self.end_of_unit();
+                }
+                self.job().done += 1;
+                self.timer = BYTE_TICKS;
+            }
+            op::FORMAT => {
+                if self.job().pending {
+                    if untaken {
+                        return self.finish(code::LATE_DATA);
+                    }
+                    let j = self.job();
+                    j.pending = false;
+                    j.done += 1;
+                    if j.done == 4 {
+                        // That was a whole sector ID; the next one is a slot away.
+                        j.done = 0;
+                        j.sector += 1;
+                        if j.sector >= j.left {
+                            return self.end_of_unit();
+                        }
+                        self.timer = SLOT - 3 * BYTE_TICKS;
+                        return;
+                    }
+                }
+                self.job().pending = true;
+                self.request_byte();
+                self.timer = BYTE_TICKS;
+            }
+            _ => self.finish(code::UNSUPPORTED),
+        }
+    }
+
+    fn request_byte(&mut self) {
+        self.status |= status::NDRQ | status::INT;
+    }
+
+    /// A sector (or ID, or the format) is complete: store it and go on to the next, or finish.
+    fn end_of_unit(&mut self) {
+        let (operation, drive, sector, left) = {
+            let j = self.job();
+            (j.op, j.drive, j.sector, j.left)
+        };
+        let (track, side) = (self.head[drive], self.side());
+        match operation {
+            op::WRITE | op::WRITE_DELETED => {
+                let bytes = self.job().buffer.clone();
+                if let Some(d) = self.drives[drive].as_mut() {
+                    d.write_sector(track, side, sector, &bytes);
+                }
+            }
+            op::FORMAT => {
+                if let Some(d) = self.drives[drive].as_mut() {
+                    d.format_track(track, side, FORMAT_FILL);
+                }
+                return self.finish(code::OK);
+            }
+            _ => {}
+        }
+        if left > 1 {
+            let j = self.job();
+            j.left -= 1;
+            j.sector += 1;
+            j.done = 0;
+            j.pending = false;
+            if operation == op::READ_ID {
+                return self.find_next_id();
+            }
+            if self.sector_present(drive, sector + 1) {
+                self.phase = Phase::Finding;
+                self.timer = self.wait_for_data(sector + 1).max(1);
+            } else {
+                self.phase = Phase::Spinning;
+                self.timer = SEARCH_REVOLUTIONS * REVOLUTION;
+            }
+        } else {
+            self.finish(code::OK);
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A controller with a blank single-sided disk in drive 0.
-    fn fdc_with_disk() -> Fdc8271 {
-        let mut fdc = Fdc8271::new();
-        fdc.drives[0] = Some(DiskImage::blank_80_track(1));
-        fdc
-    }
+    const DRIVE0: u8 = 0x40;
+    const DRIVE1: u8 = 0x80;
 
-    /// Run the controller until `condition` holds (panics if it never does).
-    fn run_until(fdc: &mut Fdc8271, condition: impl Fn(&Fdc8271) -> bool) {
-        for _ in 0..2_000_000 {
-            if condition(fdc) {
-                return;
-            }
-            fdc.tick();
-        }
-        panic!(
-            "controller never reached the expected state (status {:02X})",
-            fdc.status
-        );
-    }
-
-    fn command(fdc: &mut Fdc8271, command: u8, params: &[u8]) {
-        fdc.write(0, command | 0x40); // select drive 0
-        for &p in params {
-            fdc.write(1, p);
-        }
-    }
-
-    /// Read a whole sector the way the DOS NMI handler would: one byte per NMI.
-    fn read_sector_bytes(fdc: &mut Fdc8271, track: u8, sector: u8, count: u8) -> Vec<u8> {
-        command(fdc, command::READ_DATA, &[track, sector, count]);
-        let mut bytes = Vec::new();
-        loop {
-            run_until(fdc, |f| f.nmi_asserted());
-            if fdc.status_byte() & status::DATA_REQUEST != 0 {
-                bytes.push(fdc.read(4));
-            } else {
-                return bytes; // the "done" interrupt
+    /// A disc whose sector `n` of track `t` starts with the bytes `t`, `n` then a counting pattern.
+    fn patterned(tracks: u8) -> DiskImage {
+        let mut d = DiskImage::blank(1, tracks);
+        for t in 0..tracks {
+            for s in 0..SECTORS_PER_TRACK as u8 {
+                let bytes: Vec<u8> = (0..SECTOR_SIZE)
+                    .map(|i| {
+                        if i == 0 {
+                            t
+                        } else if i == 1 {
+                            s
+                        } else {
+                            i as u8
+                        }
+                    })
+                    .collect();
+                d.write_sector(t, 0, s, &bytes);
             }
         }
+        d.modified = false;
+        d
     }
 
-    #[test]
-    fn reads_a_sector_one_byte_per_nmi() {
-        let mut fdc = fdc_with_disk();
-        let pattern: Vec<u8> = (0..=255).collect();
-        fdc.drives[0]
-            .as_mut()
-            .unwrap()
-            .write_sector(3, 0, 7, &pattern);
-
-        let bytes = read_sector_bytes(&mut fdc, 3, 7, 1);
-        assert_eq!(bytes, pattern);
-        assert_eq!(fdc.read(1), result::OK);
-        assert!(
-            !fdc.nmi_asserted(),
-            "reading the result clears the interrupt"
-        );
-        assert_eq!(fdc.current_track(0), 3);
+    fn controller() -> Fdc8271 {
+        let mut f = Fdc8271::new();
+        f.drives[0] = Some(patterned(10));
+        f
     }
 
-    #[test]
-    fn reads_several_sectors_in_sequence() {
-        let mut fdc = fdc_with_disk();
-        fdc.drives[0]
-            .as_mut()
-            .unwrap()
-            .write_sector(0, 0, 2, &[0xAA; SECTOR_SIZE]);
-        fdc.drives[0]
-            .as_mut()
-            .unwrap()
-            .write_sector(0, 0, 3, &[0xBB; SECTOR_SIZE]);
-        let bytes = read_sector_bytes(&mut fdc, 0, 2, 2);
-        assert_eq!(bytes.len(), 512);
-        assert!(bytes[..256].iter().all(|&b| b == 0xAA));
-        assert!(bytes[256..].iter().all(|&b| b == 0xBB));
-    }
-
-    #[test]
-    fn writes_a_sector_taking_one_byte_per_nmi() {
-        let mut fdc = fdc_with_disk();
-        command(&mut fdc, command::WRITE_DATA, &[5, 1, 1]);
-        for i in 0..SECTOR_SIZE {
-            run_until(&mut fdc, |f| f.nmi_asserted());
-            fdc.write(4, (i as u8).wrapping_mul(3));
+    fn command(f: &mut Fdc8271, bytes: &[u8]) {
+        f.write(0, bytes[0]);
+        for &p in &bytes[1..] {
+            f.write(1, p);
         }
-        run_until(&mut fdc, |f| f.status_byte() == status::DONE);
-        assert_eq!(fdc.read(1), result::OK);
-
-        let sector = fdc.drives[0]
-            .as_ref()
-            .unwrap()
-            .read_sector(5, 0, 1)
-            .unwrap();
-        assert_eq!(sector[10], 30);
-        assert_eq!(sector[255], 255u8.wrapping_mul(3));
-        assert!(fdc.drives[0].as_ref().unwrap().modified);
     }
 
-    #[test]
-    fn write_protected_disks_refuse_writes() {
-        let mut fdc = fdc_with_disk();
-        fdc.drives[0].as_mut().unwrap().write_protected = true;
-        command(&mut fdc, command::WRITE_DATA, &[0, 0, 1]);
-        run_until(&mut fdc, |f| f.status_byte() == status::DONE);
-        assert_eq!(fdc.read(1), result::WRITE_PROTECTED);
-    }
-
-    #[test]
-    fn missing_sector_and_missing_disk_report_errors() {
-        let mut fdc = fdc_with_disk();
-        command(&mut fdc, command::READ_DATA, &[90, 0, 1]); // track 90: off the end
-        run_until(&mut fdc, |f| f.status_byte() == status::DONE);
-        assert_eq!(fdc.read(1), result::SECTOR_NOT_FOUND);
-
-        fdc.drives[0] = None;
-        command(&mut fdc, command::READ_DATA, &[0, 0, 1]);
-        assert_eq!(fdc.read(1), result::DRIVE_NOT_READY);
-    }
-
-    #[test]
-    fn seek_moves_the_head_and_interrupts_when_done() {
-        let mut fdc = fdc_with_disk();
-        command(&mut fdc, command::SEEK, &[20]);
-        assert!(fdc.is_busy());
-        run_until(&mut fdc, |f| f.nmi_asserted());
-        assert_eq!(fdc.read(1), result::OK);
-        assert_eq!(fdc.current_track(0), 20);
-        assert!(!fdc.is_busy());
-    }
-
-    #[test]
-    fn drive_status_reports_ready_and_track_zero() {
-        let mut fdc = fdc_with_disk();
-        command(&mut fdc, command::READ_DRIVE_STATUS, &[]);
-        let status_bits = fdc.read(1);
-        assert_eq!(status_bits & 0x04, 0x04, "drive 0 ready");
-        assert_eq!(status_bits & 0x02, 0x02, "at track 0");
-        assert_eq!(status_bits & 0x40, 0, "drive 1 not selected or empty");
-    }
-
-    #[test]
-    fn special_registers_read_back() {
-        let mut fdc = fdc_with_disk();
-        command(
-            &mut fdc,
-            command::WRITE_SPECIAL,
-            &[special::DRIVE0_TRACK, 17],
-        );
-        command(&mut fdc, command::READ_SPECIAL, &[special::DRIVE0_TRACK]);
-        assert_eq!(fdc.read(1), 17);
-    }
-
-    #[test]
-    fn formatting_fills_the_track() {
-        let mut fdc = fdc_with_disk();
-        fdc.drives[0]
-            .as_mut()
-            .unwrap()
-            .write_sector(4, 0, 0, &[1; SECTOR_SIZE]);
-        // Format track 4: 10 sectors, the CPU supplies 4 ID bytes for each.
-        command(&mut fdc, command::FORMAT, &[4, 0, 10, 0, 0]);
-        for _ in 0..40 {
-            run_until(&mut fdc, |f| f.nmi_asserted());
-            fdc.write(4, 0);
-        }
-        run_until(&mut fdc, |f| f.status_byte() == status::DONE);
-        assert_eq!(fdc.read(1), result::OK);
-        let sector = fdc.drives[0]
-            .as_ref()
-            .unwrap()
-            .read_sector(4, 0, 0)
-            .unwrap();
-        assert!(sector.iter().all(|&b| b == 0xE5));
-    }
-
-    // ---- Registers and reset ----------------------------------------------------------------
-
-    #[test]
-    fn unused_registers_read_zero_and_ignore_writes() {
-        let mut fdc = fdc_with_disk();
-        for register in [2, 3, 5, 6, 7] {
-            assert_eq!(fdc.read(register), 0, "register {register}");
-        }
-        for register in [3, 5, 6, 7] {
-            fdc.write(register, 0xFF);
-        }
-        assert!(!fdc.is_busy());
-        assert_eq!(fdc.read(0), 0);
-    }
-
-    #[test]
-    fn writing_the_reset_register_stops_a_command_in_progress() {
-        let mut fdc = fdc_with_disk();
-        command(&mut fdc, command::SEEK, &[40]);
-        assert!(fdc.is_busy());
-        fdc.write(2, 1);
-        assert!(!fdc.is_busy());
-        assert!(!fdc.nmi_asserted());
-        // A write of 0 to the reset register is not a reset.
-        command(&mut fdc, command::SEEK, &[10]);
-        fdc.write(2, 0);
-        assert!(fdc.is_busy());
-    }
-
-    #[test]
-    fn a_new_command_is_ignored_while_one_is_running() {
-        let mut fdc = fdc_with_disk();
-        command(&mut fdc, command::SEEK, &[30]);
-        command(&mut fdc, command::SEEK, &[5]); // ignored: the first is still running
-        run_until(&mut fdc, |f| f.nmi_asserted());
-        fdc.read(1);
-        assert_eq!(fdc.current_track(0), 30);
-    }
-
-    #[test]
-    fn extra_parameters_after_the_last_one_are_ignored() {
-        let mut fdc = fdc_with_disk();
-        command(
-            &mut fdc,
-            command::SEEK,
-            &[7, 99, 99, 99, 99, 99, 99, 99, 99, 99],
-        );
-        run_until(&mut fdc, |f| f.nmi_asserted());
-        fdc.read(1);
-        assert_eq!(fdc.current_track(0), 7);
-    }
-
-    #[test]
-    fn a_command_byte_that_means_nothing_reports_drive_not_ready_at_once() {
-        let mut fdc = fdc_with_disk();
-        fdc.write(0, 0x00);
-        assert_eq!(fdc.read(0) & status::RESULT_READY, status::RESULT_READY);
-        assert_eq!(fdc.read(1), result::DRIVE_NOT_READY);
-    }
-
-    // ---- Special registers --------------------------------------------------------------------
-
-    fn write_special(fdc: &mut Fdc8271, register: u8, value: u8) {
-        command(fdc, command::WRITE_SPECIAL, &[register, value]);
-    }
-
-    fn read_special(fdc: &mut Fdc8271, register: u8) -> u8 {
-        command(fdc, command::READ_SPECIAL, &[register]);
-        assert_eq!(
-            fdc.status_byte() & status::RESULT_READY,
-            status::RESULT_READY
-        );
-        fdc.read(1)
-    }
-
-    #[test]
-    fn the_track_registers_and_drive_output_can_be_written_and_read_back() {
-        let mut fdc = fdc_with_disk();
-        write_special(&mut fdc, special::DRIVE0_TRACK, 12);
-        write_special(&mut fdc, special::DRIVE1_TRACK, 34);
-        write_special(&mut fdc, special::DRIVE_OUTPUT, 0x20);
-        assert_eq!(fdc.current_track(0), 12);
-        assert_eq!(fdc.current_track(1), 34);
-        assert_eq!(read_special(&mut fdc, special::DRIVE0_TRACK), 12);
-        assert_eq!(read_special(&mut fdc, special::DRIVE1_TRACK), 34);
-        assert_eq!(read_special(&mut fdc, special::DRIVE_OUTPUT), 0x20);
-        assert_eq!(read_special(&mut fdc, special::SCAN_COUNT), 0);
-        write_special(&mut fdc, special::MODE, 0xC1); // accepted, with no effect to see
-        assert!(!fdc.is_busy());
-    }
-
-    #[test]
-    fn an_unknown_special_register_is_refused_for_both_reading_and_writing() {
-        let mut fdc = fdc_with_disk();
-        write_special(&mut fdc, 0x7E, 1);
-        assert_eq!(fdc.status_byte(), status::DONE);
-        assert_eq!(fdc.read(1), result::SECTOR_NOT_FOUND);
-        command(&mut fdc, command::READ_SPECIAL, &[0x7E]);
-        assert_eq!(fdc.status_byte(), status::DONE);
-        assert_eq!(fdc.read(1), result::SECTOR_NOT_FOUND);
-    }
-
-    #[test]
-    fn specify_takes_four_parameters_and_completes_without_a_result() {
-        let mut fdc = fdc_with_disk();
-        command(&mut fdc, command::SPECIFY, &[13, 4, 5, 6]);
-        assert!(!fdc.is_busy());
-        assert_eq!(fdc.status_byte(), 0);
-        command(&mut fdc, command::SPECIFY, &[13, 4]); // not all given yet
-        assert!(fdc.is_busy());
-    }
-
-    // ---- More commands ----------------------------------------------------------------------------
-
-    #[test]
-    fn read_data_and_deleted_data_is_read_data() {
-        let mut fdc = fdc_with_disk();
-        fdc.drives[0]
-            .as_mut()
-            .unwrap()
-            .write_sector(2, 0, 4, &[0x5A; SECTOR_SIZE]);
-        command(&mut fdc, 0x17, &[2, 4, 1]); // the command code for "read data and deleted data"
-        let mut count = 0;
-        loop {
-            run_until(&mut fdc, |f| f.nmi_asserted());
-            if fdc.status_byte() & status::DATA_REQUEST == 0 {
+    /// Run until the command ends, feeding or collecting data as the controller asks.
+    /// Returns the bytes read and the result code.
+    fn run(f: &mut Fdc8271, to_write: &[u8]) -> (Vec<u8>, u8) {
+        let (mut got, mut fed) = (Vec::new(), 0);
+        for _ in 0..5_000_000u32 {
+            f.tick();
+            let s = f.status_byte();
+            if s & status::NDRQ != 0 {
+                if f.job
+                    .as_ref()
+                    .is_some_and(|j| matches!(j.op, op::WRITE | op::FORMAT))
+                {
+                    f.write(4, *to_write.get(fed).unwrap_or(&0));
+                    fed += 1;
+                } else {
+                    got.push(f.read(4));
+                }
+            } else if s & status::BUSY == 0 {
                 break;
             }
-            assert_eq!(fdc.read(4), 0x5A);
-            count += 1;
-        }
-        assert_eq!(count, SECTOR_SIZE);
-    }
-
-    #[test]
-    fn verify_checks_the_sector_but_hands_over_no_data() {
-        let mut fdc = fdc_with_disk();
-        command(&mut fdc, command::VERIFY, &[1, 2, 1]);
-        let mut data_requested = false;
-        for _ in 0..2_000_000 {
-            data_requested |= fdc.status_byte() & status::DATA_REQUEST != 0;
-            if fdc.status_byte() == status::DONE {
-                break;
-            }
-            fdc.tick();
-        }
-        assert_eq!(fdc.status_byte(), status::DONE);
-        assert!(!data_requested, "nothing for the CPU to fetch");
-        assert_eq!(fdc.read(1), result::OK);
-        // And a sector that is not there fails.
-        command(&mut fdc, command::VERIFY, &[200, 0, 1]);
-        run_until(&mut fdc, |f| f.status_byte() == status::DONE);
-        assert_eq!(fdc.read(1), result::SECTOR_NOT_FOUND);
-    }
-
-    #[test]
-    fn read_id_gives_the_sectors_id_field() {
-        let mut fdc = fdc_with_disk();
-        command(&mut fdc, command::READ_ID, &[6, 3, 1]);
-        let mut id = Vec::new();
-        loop {
-            run_until(&mut fdc, |f| f.nmi_asserted());
-            if fdc.status_byte() & status::DATA_REQUEST == 0 {
-                break;
-            }
-            id.push(fdc.read(4));
         }
         assert_eq!(
-            id,
-            [6, 0, 3, 1],
-            "track, side, sector, and 1 for 256-byte sectors"
+            f.status_byte() & status::INT,
+            status::INT,
+            "ended with an interrupt"
         );
+        let code = f.read(1);
+        assert!(!f.nmi_asserted(), "reading the result lowers NMI");
+        (got, code)
     }
 
     #[test]
-    fn format_clears_the_whole_track_to_the_filler_byte_and_leaves_the_others_alone() {
-        let mut fdc = fdc_with_disk();
-        let disk = fdc.drives[0].as_mut().unwrap();
-        disk.write_sector(4, 0, 0, &[0x11; SECTOR_SIZE]);
-        disk.write_sector(5, 0, 0, &[0x22; SECTOR_SIZE]);
-        // Format track 4: the CPU supplies a 4-byte ID for each of the 10 sectors.
-        command(&mut fdc, command::FORMAT, &[4, 0, 10, 0, 0]);
-        for _ in 0..40 {
-            run_until(&mut fdc, |f| f.nmi_asserted());
-            fdc.write(4, 0);
-        }
-        run_until(&mut fdc, |f| f.status_byte() == status::DONE);
-        assert_eq!(fdc.read(1), result::OK);
-        let disk = fdc.drives[0].as_ref().unwrap();
-        assert!(
-            disk.read_sector(4, 0, 0)
-                .unwrap()
-                .iter()
-                .all(|&b| b == 0xE5)
-        );
-        assert!(
-            disk.read_sector(4, 0, 9)
-                .unwrap()
-                .iter()
-                .all(|&b| b == 0xE5)
-        );
-        assert!(
-            disk.read_sector(5, 0, 0)
-                .unwrap()
-                .iter()
-                .all(|&b| b == 0x22),
-            "track 5 untouched"
-        );
+    fn reading_a_sector_returns_its_256_bytes_and_a_good_result() {
+        let mut f = controller();
+        command(&mut f, &[DRIVE0 | op::READ, 3, 4, (1 << 5) | 1]);
+        let (data, code) = run(&mut f, &[]);
+        assert_eq!(code, code::OK);
+        assert_eq!(data.len(), 256);
+        assert_eq!(&data[..4], &[3, 4, 2, 3]);
     }
 
     #[test]
-    fn formatting_a_write_protected_disk_is_refused() {
-        let mut fdc = fdc_with_disk();
-        fdc.drives[0].as_mut().unwrap().write_protected = true;
-        command(&mut fdc, command::FORMAT, &[0, 0, 10, 0, 0]);
-        run_until(&mut fdc, |f| f.status_byte() == status::DONE);
-        assert_eq!(fdc.read(1), result::WRITE_PROTECTED);
+    fn reading_several_sectors_streams_them_in_order() {
+        let mut f = controller();
+        command(&mut f, &[DRIVE0 | op::READ, 0, 8, (1 << 5) | 2]);
+        let (data, code) = run(&mut f, &[]);
+        assert_eq!(code, code::OK);
+        assert_eq!(data.len(), 512);
+        assert_eq!(data[1], 8);
+        assert_eq!(data[257], 9);
     }
 
     #[test]
-    fn a_multi_sector_write_goes_to_consecutive_sectors() {
-        let mut fdc = fdc_with_disk();
-        command(&mut fdc, command::WRITE_DATA, &[1, 3, 2]);
-        for i in 0..2 * SECTOR_SIZE {
-            run_until(&mut fdc, |f| f.nmi_asserted());
-            fdc.write(4, if i < SECTOR_SIZE { 0xAA } else { 0xBB });
-        }
-        run_until(&mut fdc, |f| f.status_byte() == status::DONE);
-        let disk = fdc.drives[0].as_ref().unwrap();
-        assert!(
-            disk.read_sector(1, 0, 3)
-                .unwrap()
-                .iter()
-                .all(|&b| b == 0xAA)
-        );
-        assert!(
-            disk.read_sector(1, 0, 4)
-                .unwrap()
-                .iter()
-                .all(|&b| b == 0xBB)
-        );
-        assert!(disk.read_sector(1, 0, 5).unwrap().iter().all(|&b| b == 0));
-    }
-
-    // ---- The second drive and the second side -----------------------------------------------------
-
-    #[test]
-    fn drive_1_is_selected_by_bit_7_of_the_command_byte() {
-        let mut fdc = fdc_with_disk(); // a disk in drive 0 only
-        fdc.drives[1] = Some(DiskImage::blank_80_track(1));
-        fdc.drives[1]
-            .as_mut()
-            .unwrap()
-            .write_sector(0, 0, 0, &[0x77; SECTOR_SIZE]);
-        fdc.write(0, command::READ_DATA | 0x80);
-        for parameter in [0, 0, 1] {
-            fdc.write(1, parameter);
-        }
-        run_until(&mut fdc, |f| f.nmi_asserted());
-        assert_eq!(fdc.read(4), 0x77, "from drive 1, not drive 0");
-    }
-
-    #[test]
-    fn drive_status_shows_which_drives_have_a_disk_and_which_were_asked_about() {
-        let mut fdc = fdc_with_disk();
-        fdc.drives[1] = Some(DiskImage::blank_80_track(1));
-        fdc.write(0, command::READ_DRIVE_STATUS | 0xC0); // ask about both drives
-        let both = fdc.read(1);
-        assert_eq!((both & 0x04, both & 0x40), (0x04, 0x40), "both ready");
-        fdc.drives[1] = None;
-        fdc.write(0, command::READ_DRIVE_STATUS | 0xC0);
-        let one = fdc.read(1);
-        assert_eq!((one & 0x04, one & 0x40), (0x04, 0), "drive 1 has no disk");
-        fdc.write(0, command::READ_DRIVE_STATUS | 0x80); // asked about drive 1 only
-        assert_eq!(
-            fdc.read(1) & 0x04,
-            0,
-            "drive 0 not asked about, so not reported"
-        );
-    }
-
-    #[test]
-    fn the_side_bit_of_the_drive_output_chooses_which_side_of_a_double_sided_disk_is_read() {
-        let mut fdc = Fdc8271::new();
-        let mut disk = DiskImage::blank_80_track(2);
-        disk.write_sector(3, 0, 1, &[0x01; SECTOR_SIZE]);
-        disk.write_sector(3, 1, 1, &[0x02; SECTOR_SIZE]);
-        fdc.drives[0] = Some(disk);
-        let first_byte = |fdc: &mut Fdc8271| {
-            command(fdc, command::READ_DATA, &[3, 1, 1]);
-            run_until(fdc, |f| f.nmi_asserted());
-            let byte = fdc.read(4);
-            run_until(fdc, |f| f.status_byte() == status::DONE || f.nmi_asserted());
-            fdc.write(2, 1); // reset to drop the rest of the transfer
-            byte
-        };
-        write_special(&mut fdc, special::DRIVE_OUTPUT, 0x00);
-        assert_eq!(first_byte(&mut fdc), 0x01, "side 0");
-        write_special(&mut fdc, special::DRIVE_OUTPUT, 0x20);
-        assert_eq!(first_byte(&mut fdc), 0x02, "side 1");
-    }
-
-    #[test]
-    fn a_default_controller_is_the_same_as_a_new_one() {
-        let mut fdc = Fdc8271::default();
-        assert!(!fdc.is_busy());
-        assert_eq!(fdc.read(0), 0);
-        assert_eq!(SECTORS, SECTORS_PER_TRACK);
-    }
-
-    // ---- Found by mutation testing -----------------------------------------------------------------
-
-    /// Ticks from the end of a command's last parameter until the controller interrupts.
-    fn ticks_until_interrupt(fdc: &mut Fdc8271) -> u32 {
-        let mut ticks = 0;
-        while !fdc.nmi_asserted() {
-            fdc.tick();
+    fn consecutive_sectors_arrive_without_losing_a_revolution() {
+        let mut f = controller();
+        command(&mut f, &[DRIVE0 | op::READ, 0, 0, (1 << 5) | 10]);
+        let mut ticks = 0u32;
+        while f.is_busy() {
+            f.tick();
             ticks += 1;
-            assert!(ticks < 5_000_000, "never interrupted");
+            if f.status_byte() & status::NDRQ != 0 {
+                f.read(4);
+            }
         }
-        ticks
+        // A whole track in one go takes about one turn of the disc plus the wait to start, not ten.
+        assert!(ticks < 2 * REVOLUTION + 20_000, "{ticks} ticks");
     }
 
     #[test]
-    fn a_seek_takes_a_fixed_start_time_plus_a_time_per_track_moved() {
-        let mut fdc = fdc_with_disk();
-        command(&mut fdc, command::SEEK, &[0]);
-        assert_eq!(ticks_until_interrupt(&mut fdc), COMMAND_START_CYCLES);
-        fdc.read(1);
-        command(&mut fdc, command::SEEK, &[4]);
+    fn the_head_steps_to_the_track_and_the_seek_takes_time() {
+        let mut f = controller();
+        command(&mut f, &[DRIVE0 | op::SEEK, 7]);
+        let mut ticks = 0;
+        while f.is_busy() {
+            f.tick();
+            ticks += 1;
+        }
+        assert!(ticks >= 7 * f.step_ticks, "{ticks}");
+        assert_eq!(f.current_track(0), 7);
+        assert_eq!(f.read(1), code::OK);
+    }
+
+    #[test]
+    fn writing_a_sector_stores_it_and_marks_the_disc_modified() {
+        let mut f = controller();
+        let data: Vec<u8> = (0..=255).rev().collect();
+        command(&mut f, &[DRIVE0 | op::WRITE, 2, 5, (1 << 5) | 1]);
+        let (_, code) = run(&mut f, &data);
+        assert_eq!(code, code::OK);
+        let d = f.drives[0].as_ref().unwrap();
+        assert_eq!(d.read_sector(2, 0, 5).unwrap(), &data[..]);
+        assert!(d.modified);
         assert_eq!(
-            ticks_until_interrupt(&mut fdc),
-            COMMAND_START_CYCLES + 4 * SEEK_CYCLES_PER_TRACK
-        );
-        fdc.read(1);
-        command(&mut fdc, command::SEEK, &[1]); // 3 tracks back
-        assert_eq!(
-            ticks_until_interrupt(&mut fdc),
-            COMMAND_START_CYCLES + 3 * SEEK_CYCLES_PER_TRACK
+            d.read_sector(2, 0, 4).unwrap()[1],
+            4,
+            "the neighbour is untouched"
         );
     }
 
     #[test]
-    fn drive_status_has_exactly_the_bits_the_data_sheet_gives() {
-        let mut fdc = fdc_with_disk();
-        fdc.drives[1] = Some(DiskImage::blank_80_track(1));
-        fdc.write(0, command::READ_DRIVE_STATUS | 0x40); // select drive 0 only
-        assert_eq!(fdc.read(1), 0x80 | 0x08 | 0x02 | 0x04);
-        fdc.write(0, command::READ_DRIVE_STATUS | 0x80); // drive 1 only
-        assert_eq!(fdc.read(1), 0x80 | 0x08 | 0x02 | 0x40);
-        write_special(&mut fdc, special::DRIVE1_TRACK, 5); // bit 7 chooses drive 1 for the track bit
-        fdc.write(0, command::READ_DRIVE_STATUS | 0xC0); // both
-        assert_eq!(fdc.read(1), 0x80 | 0x08 | 0x04 | 0x40, "not at track 0 now");
+    fn a_write_protected_disc_refuses_writes_and_formats() {
+        let mut f = controller();
+        f.drives[0].as_mut().unwrap().write_protected = true;
+        command(&mut f, &[DRIVE0 | op::WRITE, 0, 0, (1 << 5) | 1]);
+        assert_eq!(f.read(1), code::WRITE_PROTECTED);
+        command(&mut f, &[DRIVE0 | op::FORMAT, 0, 0x21, (1 << 5) | 10, 0, 0]);
+        assert_eq!(f.read(1), code::WRITE_PROTECTED);
+        assert!(!f.drives[0].as_ref().unwrap().modified);
     }
 
     #[test]
-    fn writing_the_mode_register_is_accepted_and_ends_with_no_result() {
-        let mut fdc = fdc_with_disk();
-        write_special(&mut fdc, special::MODE, 0xC1);
-        assert_eq!(
-            fdc.status_byte(),
-            0,
-            "finished at once, no interrupt, no error"
+    fn a_missing_sector_or_disc_is_reported() {
+        let mut f = controller();
+        command(&mut f, &[DRIVE0 | op::READ, 3, 12, (1 << 5) | 1]);
+        let (data, code) = run(&mut f, &[]);
+        assert!(data.is_empty());
+        assert_eq!(code, code::NOT_FOUND);
+        command(&mut f, &[DRIVE1 | op::READ, 0, 0, (1 << 5) | 1]);
+        assert_eq!(f.read(1), code::NOT_READY, "no disc in drive 1");
+        command(&mut f, &[op::READ, 0, 0, (1 << 5) | 1]);
+        assert_eq!(f.read(1), code::NOT_READY, "no drive selected");
+        command(&mut f, &[DRIVE0 | op::READ, 40, 0, (1 << 5) | 1]);
+        let (_, code) = run(&mut f, &[]);
+        assert_eq!(code, code::NOT_FOUND, "past the last track");
+    }
+
+    #[test]
+    fn a_byte_the_cpu_does_not_take_in_time_is_a_late_data_error() {
+        let mut f = controller();
+        command(&mut f, &[DRIVE0 | op::READ, 0, 0, (1 << 5) | 1]);
+        for _ in 0..2 * REVOLUTION {
+            f.tick();
+            if !f.is_busy() {
+                break;
+            }
+        }
+        assert!(!f.is_busy(), "the transfer gave up");
+        assert_eq!(f.read(1), code::LATE_DATA);
+    }
+
+    #[test]
+    fn formatting_a_track_fills_it_with_the_fill_byte() {
+        let mut f = controller();
+        command(&mut f, &[DRIVE0 | op::FORMAT, 4, 0x21, (1 << 5) | 10, 0, 0]);
+        let ids: Vec<u8> = (0..10u8).flat_map(|s| [4, 0, s, 1]).collect();
+        let (_, code) = run(&mut f, &ids);
+        assert_eq!(code, code::OK);
+        let d = f.drives[0].as_ref().unwrap();
+        assert!(
+            d.read_sector(4, 0, 7)
+                .unwrap()
+                .iter()
+                .all(|&b| b == FORMAT_FILL)
         );
+        assert_eq!(
+            d.read_sector(5, 0, 7).unwrap()[1],
+            7,
+            "other tracks are untouched"
+        );
+    }
+
+    #[test]
+    fn read_id_reports_track_side_sector_and_size() {
+        let mut f = controller();
+        command(&mut f, &[DRIVE0 | op::READ_ID, 0, 0, 2]);
+        let (ids, code) = run(&mut f, &[]);
+        assert_eq!(code, code::OK);
+        assert_eq!(ids.len(), 8);
+        assert_eq!((ids[0], ids[1], ids[3]), (0, 0, 1));
+        assert_eq!(
+            (ids[6] + 10 - ids[2]) % 10,
+            1,
+            "consecutive IDs follow each other"
+        );
+    }
+
+    #[test]
+    fn special_registers_hold_what_was_written() {
+        let mut f = controller();
+        command(&mut f, &[op::WRITE_SPECIAL, reg::TRACK0, 33]);
+        command(&mut f, &[op::READ_SPECIAL, reg::TRACK0]);
+        assert_eq!(f.read(1), 33);
+        assert!(!f.is_busy());
+        assert!(!f.nmi_asserted(), "reading a register raises no interrupt");
+    }
+
+    #[test]
+    fn drive_status_shows_which_drives_hold_discs() {
+        let mut f = controller();
+        command(&mut f, &[DRIVE0 | op::DRIVE_STATUS]);
+        let s = f.read(1);
+        assert_eq!(s & 0x04, 0x04, "drive 0 ready");
+        assert_eq!(s & 0x40, 0, "drive 1 not ready");
+        assert_eq!(s & 0x08, 0x08, "head on track 0");
+        f.drives[1] = Some(patterned(2));
+        command(&mut f, &[DRIVE0 | op::DRIVE_STATUS]);
+        assert_eq!(f.read(1) & 0x40, 0x40);
+    }
+
+    #[test]
+    fn the_side_bit_of_the_output_port_chooses_the_side() {
+        let mut f = Fdc8271::new();
+        let mut d = DiskImage::blank(2, 3);
+        d.write_sector(1, 0, 2, &[0x11]);
+        d.write_sector(1, 1, 2, &[0x22]);
+        f.drives[0] = Some(d);
+        command(&mut f, &[DRIVE0 | op::READ, 1, 2, (1 << 5) | 1]);
+        assert_eq!(run(&mut f, &[]).0[0], 0x11);
+        command(&mut f, &[op::WRITE_SPECIAL, reg::DRIVE_OUTPUT, OUTPUT_SIDE]);
+        command(&mut f, &[DRIVE0 | op::READ, 1, 2, (1 << 5) | 1]);
+        assert_eq!(run(&mut f, &[]).0[0], 0x22);
+    }
+
+    #[test]
+    fn reset_abandons_the_command_but_keeps_the_discs() {
+        let mut f = controller();
+        command(&mut f, &[DRIVE0 | op::READ, 0, 0, (1 << 5) | 1]);
+        assert!(f.is_busy());
+        f.write(2, 1);
+        f.write(2, 0);
+        assert!(!f.is_busy());
+        assert!(f.drives[0].is_some());
+        command(&mut f, &[DRIVE0 | op::SEEK, 1]);
+        assert!(f.is_busy(), "and it accepts commands again");
+    }
+
+    #[test]
+    fn a_command_written_while_busy_is_ignored() {
+        let mut f = controller();
+        command(&mut f, &[DRIVE0 | op::SEEK, 5]);
+        f.write(0, DRIVE0 | op::SEEK);
+        f.write(1, 9);
+        while f.is_busy() {
+            f.tick();
+        }
+        assert_eq!(f.current_track(0), 5);
     }
 }

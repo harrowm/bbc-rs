@@ -52,7 +52,13 @@ Taken from memory of the Advanced User Guide and checked only by the MOS and the
 - Tape: the MOS needs to see *no* carrier before carrier (see `tape.rs`); a quarter second of silence and
   2 ms of motor spin-up noise are added to every tape.
 - Serial ULA: bit 7 motor, bit 6 RS423 select (the MOS writes `64` at reset).
-- 8271 timing is that of the Atom model in `atom-rs`: fixed seek and sector start delays, 64 us per byte.
+- **8271 (rewritten 2026-12-19 from the data sheet as summarised in the Advanced User Guide; the Intel data sheet itself
+  could not be found online, so these details are from memory of it and are checked only by running the DFS and the games):**
+  the Read Drive Status bits (ready 0 = bit 2, ready 1 = bit 6, track 0 = bit 3, write protect = bit 4; the others read 0),
+  that the side is bit 5 of the drive output port (special register `&23`), the late-data result code `&0A`, the
+  "unsupported" code `&1E` we return for scan commands, the `&E5` format fill byte, the position of the data field in
+  a sector slot (44 bytes in) and the two-revolution search before "sector not found". The timing model is ours: a
+  300 rpm disc, ten sectors a track, 64 us a byte, step rate and settle from the Specify command.
 - Teletext glyphs are Bedstead's SAA5050 bitmaps (CC0) with the chip's diagonal smoothing; the two interlaced
   fields are shown as a 50% blend on one canvas line rather than as real interlace.
 - Elite's split ragged at launch: pressing f0 loads the flight code from disc (about 18 KB, frames 30-90 of the

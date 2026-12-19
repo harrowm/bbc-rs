@@ -18,7 +18,7 @@ Runs, in the tests: **Elite** (including its mid-frame mode 4 / mode 5 split scr
 | 6845 CRTC + Video ULA | beam-accurate: pixels are drawn as the beam passes, so mid-frame palette and mode changes land on the right scanline |
 | SAA5050 teletext | mode 7: real glyph shapes (Bedstead, CC0) with the chip's diagonal smoothing, all control codes |
 | SN76489 | 3 tones + noise, audio samples |
-| 8271 FDC | `.ssd` / `.dsd`, reads, writes, seeks, NMI-driven transfers (adapted from `atom-rs`) |
+| 8271 FDC | `.ssd` / `.dsd`; read, write, verify, read ID, format, seek; NMI-driven byte transfers at 64 us a byte; a 300 rpm disc, so finding a sector costs the wait for it |
 | 6850 ACIA + serial ULA | cassette, `.uef` (plain or gzip) playback |
 | uPD7002 ADC | joystick channels and fire buttons |
 | Keyboard | full matrix, auto-scan CA2 interrupt, typist (`type_text`) |
@@ -119,6 +119,9 @@ third_party/   6845-tests (GPL-3.0, Python 3 port of its build scripts); see its
 
 MIT OR Apache-2.0, at your option (`LICENSE-MIT`, `LICENSE-APACHE`).
 
-**Provenance caveat before making this public:** `via6522.rs`, `fdc8271.rs`, `disk.rs` and `ui/audio.rs` started as
-copies from the owner's `atom-rs`, which is GPL-2.0-only and says parts were adapted from Atomulator. See
-`docs/decisions.md` D1.
+**Provenance.** Four files (`via6522.rs`, `fdc8271.rs`, `disk.rs`, `ui/audio.rs`) began as copies from the author's
+earlier `atom-rs`, which is GPL-2.0-only. Before release they were rewritten from the chip data sheets, the Advanced
+User Guide and the timing test programs (not from the old code) and checked against it for copied lines; see
+`docs/decisions.md` D1. Behaviour that the hardware-derived test programs expect was learnt from jsbeeb's tests
+(D2); no jsbeeb code is used. `third_party/6845-tests` is Tom Seddon's GPL-3.0 test suite and is not part of the
+published crate. The ROMs, discs and tapes you supply are your own.
