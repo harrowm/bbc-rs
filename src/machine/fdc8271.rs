@@ -25,25 +25,33 @@
 //! come round, and a multi-sector transfer of consecutive sectors streams at full speed, as on the real
 //! machine. Head movement costs the specified step rate and settle time.
 //!
-//! Reference: Intel 8271 data sheet, as summarised in the BBC Micro Advanced User Guide (the disc filing
-//! chapter) and the Acorn DFS manuals.
+//! Reference: Intel 8271 data sheet (the command, status, result, special-register and track-format pages; checked
+//! against the code on 2026-12-19), the BBC Micro Advanced User Guide (the disc filing chapter) and the Acorn DFS
+//! manuals. What the data sheet does not say (the BBC's wiring of drive select and side, the 8271's internal
+//! delays) is listed in `docs/verify.md`.
 
 use serde::{Deserialize, Serialize};
 
 use super::disk::{DiskImage, SECTOR_SIZE, SECTORS_PER_TRACK};
 
-/// Ticks (1 MHz) for the disc to turn once.
-const REVOLUTION: u32 = 200_000;
-/// Ticks one sector occupies on the track.
-const SLOT: u32 = REVOLUTION / SECTORS_PER_TRACK as u32;
-/// Ticks from the start of a sector (its ID field) to its first data byte.
-const DATA_OFFSET: u32 = 44 * BYTE_TICKS;
+/// Ticks (1 MHz) for the disc to turn once: the data sheet's mini-diskette track is 3125 bytes, and at 64 us a
+/// byte that is the 200 ms of a 300 rpm turn.
+const REVOLUTION: u32 = 3125 * BYTE_TICKS;
 /// Ticks per data byte.
 const BYTE_TICKS: u32 = 64;
+/// Where the first ID field starts: after the index, gap 1 is 16 bytes of `FF` and 6 of sync.
+const FIRST_ID: u32 = 22 * BYTE_TICKS;
+/// Ticks one sector occupies: ID field (7 bytes), gap 2 (11 + 6), data field (mark, 256, 2 CRC = 259) and
+/// gap 3 (21 + 6), 310 bytes in all.
+const SLOT: u32 = 310 * BYTE_TICKS;
+/// Ticks from the start of a sector's ID field to its first data byte: the ID field, gap 2 and the data mark.
+const DATA_OFFSET: u32 = (7 + 17 + 1) * BYTE_TICKS;
+const _: () = assert!(FIRST_ID + SECTORS_PER_TRACK as u32 * SLOT <= REVOLUTION);
 /// Ticks the chip takes to start a command.
 const START_TICKS: u32 = 100;
-/// Revolutions the chip searches for a sector before giving up.
-const SEARCH_REVOLUTIONS: u32 = 2;
+/// Revolutions the chip searches for a sector before giving up: "within one complete revolution of the
+/// diskette (two index marks encountered)".
+const SEARCH_REVOLUTIONS: u32 = 1;
 /// What a formatted sector is filled with.
 const FORMAT_FILL: u8 = 0xE5;
 
@@ -419,14 +427,16 @@ impl Fdc8271 {
             value |= 0x40;
         }
         if let Some(d) = self.selected() {
+            // From the data sheet: bit 1 track 0, bit 3 write protect (bit 4 is the index pulse, bit 5 write
+            // fault, bit 0 the count/optional input; none of those is modelled).
             if self.head[d] == 0 {
-                value |= 0x08;
+                value |= 0x02;
             }
             if self.drives[d]
                 .as_ref()
                 .is_some_and(|disc| disc.write_protected)
             {
-                value |= 0x10;
+                value |= 0x08;
             }
         }
         value
@@ -472,7 +482,7 @@ impl Fdc8271 {
 
     /// Ticks until a sector's data begins passing under the head.
     fn wait_for_data(&self, sector: u8) -> u32 {
-        let start = u32::from(sector) * SLOT + DATA_OFFSET;
+        let start = FIRST_ID + u32::from(sector) * SLOT + DATA_OFFSET;
         (start + REVOLUTION - self.angle) % REVOLUTION
     }
 
@@ -563,8 +573,13 @@ impl Fdc8271 {
 
     fn find_next_id(&mut self) {
         // The next ID field to pass under the head.
-        let next = (self.angle / SLOT + 1) % SECTORS_PER_TRACK as u32;
-        let wait = (next * SLOT + REVOLUTION - self.angle) % REVOLUTION;
+        // The first ID field that starts after the head's present position, or the first on the next turn.
+        let (next, wait) = (0..SECTORS_PER_TRACK as u32)
+            .map(|n| (n, FIRST_ID + n * SLOT))
+            .find(|&(_, start)| start > self.angle)
+            .map_or((0, REVOLUTION - self.angle + FIRST_ID), |(n, start)| {
+                (n, start - self.angle)
+            });
         let drive = self.job().drive;
         let (track, side) = (self.head[drive], self.side());
         let j = self.job();
@@ -976,10 +991,52 @@ mod tests {
         let s = f.read(1);
         assert_eq!(s & 0x04, 0x04, "drive 0 ready");
         assert_eq!(s & 0x40, 0, "drive 1 not ready");
-        assert_eq!(s & 0x08, 0x08, "head on track 0");
+        assert_eq!(s & 0x02, 0x02, "head on track 0");
+        assert_eq!(s & 0x08, 0, "not write protected");
         f.drives[1] = Some(patterned(2));
         command(&mut f, &[DRIVE0 | op::DRIVE_STATUS]);
         assert_eq!(f.read(1) & 0x40, 0x40);
+    }
+
+    #[test]
+    fn drive_status_follows_the_data_sheet_bit_layout() {
+        // Data sheet, Read Drive Status: D6 ready 1, D4 index, D3 write protect, D2 ready 0, D1 track 0.
+        let mut f = controller();
+        f.drives[0].as_mut().unwrap().write_protected = true;
+        command(&mut f, &[DRIVE0 | op::DRIVE_STATUS]);
+        assert_eq!(f.read(1), 0x04 | 0x02 | 0x08);
+        command(&mut f, &[DRIVE0 | op::SEEK, 3]);
+        run(&mut f, &[]);
+        command(&mut f, &[DRIVE0 | op::DRIVE_STATUS]);
+        assert_eq!(f.read(1), 0x04 | 0x08, "off track 0 the bit goes");
+    }
+
+    #[test]
+    fn a_missing_sector_is_given_up_after_one_revolution() {
+        // "within one complete revolution of the diskette (two index marks encountered)".
+        let mut f = controller();
+        command(&mut f, &[DRIVE0 | op::READ, 0, 200, 0x21]);
+        let mut ticks = 0u32;
+        while f.status_byte() & status::BUSY != 0 && ticks < 2 * REVOLUTION {
+            f.tick();
+            ticks += 1;
+        }
+        assert!(
+            ticks > REVOLUTION - 1_000 && ticks < REVOLUTION + 5_000,
+            "took {ticks} ticks"
+        );
+        assert_eq!(f.read(1), code::NOT_FOUND);
+    }
+
+    #[test]
+    fn the_track_layout_is_the_data_sheets() {
+        // 10 sectors of 256 bytes: gap 1 is 22 bytes, then a sector is 7 + 17 + 259 + 27 = 310 bytes.
+        assert_eq!(FIRST_ID, 22 * 64);
+        assert_eq!(SLOT, 310 * 64);
+        assert_eq!(DATA_OFFSET, 25 * 64);
+        // The last sector ends (before gap 4's 30 bytes) inside the 3125 byte track.
+        assert_eq!(REVOLUTION, 3125 * 64);
+        assert!(FIRST_ID + 9 * SLOT + 283 * 64 + 30 * 64 == REVOLUTION);
     }
 
     #[test]

@@ -9,7 +9,8 @@
   ignored) went from 100% / 100% / 100% / 35% to 6% / 20% / 15% / 7%; what remains is function signatures the callers
   need, field names such as `write_protected`, and `cpal` calls. **Limits of this:** the rewriter had seen the old code
   earlier in the same project, so this is a rewrite, not a clean-room in the strict (two-person) sense; and the
-  8271 data sheet could not be found online, so some of its details are from memory (see verify.md). If a
+  8271 data sheet was not available when it was written; it was supplied afterwards and the code was checked against it
+  (verify.md lists what that fixed and what it cannot confirm). If a
   strict clean room matters, have someone who has not seen `atom-rs` re-implement `fdc8271.rs` from the data sheet.
   `~/electron-rs` is GPL-3.0-or-later and is read for ideas only; no code copied.
 - D2: Hardware facts come from the Advanced User Guide and chip datasheets; ROMs are used as oracles. From the

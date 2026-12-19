@@ -52,13 +52,24 @@ Taken from memory of the Advanced User Guide and checked only by the MOS and the
 - Tape: the MOS needs to see *no* carrier before carrier (see `tape.rs`); a quarter second of silence and
   2 ms of motor spin-up noise are added to every tape.
 - Serial ULA: bit 7 motor, bit 6 RS423 select (the MOS writes `64` at reset).
-- **8271 (rewritten 2026-12-19 from the data sheet as summarised in the Advanced User Guide; the Intel data sheet itself
-  could not be found online, so these details are from memory of it and are checked only by running the DFS and the games):**
-  the Read Drive Status bits (ready 0 = bit 2, ready 1 = bit 6, track 0 = bit 3, write protect = bit 4; the others read 0),
-  that the side is bit 5 of the drive output port (special register `&23`), the late-data result code `&0A`, the
-  "unsupported" code `&1E` we return for scan commands, the `&E5` format fill byte, the position of the data field in
-  a sector slot (44 bytes in) and the two-revolution search before "sector not found". The timing model is ours: a
-  300 rpm disc, ten sectors a track, 64 us a byte, step rate and settle from the Specify command.
+- **8271, checked against the Intel data sheet on 2026-12-19** (the `D8271.pdf` scan, AFN-00223B; the pages were read as images).
+  *Confirmed by the data sheet:* every opcode (read `13`, read+deleted `17`, write `0B`, write deleted `0F`, verify `1F`,
+  scan `00`/`04`, read ID `1B`, format `23`, seek `29`, read drive status `2C`, specify `35`, write/read special `3A`/`3D`) and
+  its parameters; the status register (busy 7, command full 6, parameter full 5, result full 4, INT 3, non-DMA request 2); the
+  result byte (completion type bits 4-3, code bits 2-1: late data `0A`, not ready `10`, write protect `12`, sector not found
+  `18`); standard versus immediate results; the special-register addresses (`06 12 13 14 17 1A 22 23`, bad tracks `10 11 18 19`);
+  the track layout (3125 bytes a track; gap 1 22 bytes, then 310 per sector: ID 7, gap 2 17, data field 259, gap 3 27, gap 4 30)
+  at 64 us a byte; E5 as the format fill; "sector not found" after one revolution; the specify step rate and settle time doubled for
+  mini-floppies.
+  *Fixed by that check:* the Read Drive Status bits (track 0 is bit 1, write protect bit 3; ready 0 bit 2, ready 1 bit 6, as before);
+  the search limit (one revolution, not two); the sector positions (first ID 22 bytes after the index, data 25 bytes after its ID).
+  *Not in the data sheet, so still unverified:* that the BBC wires drive select to command bits 6 and 7 as drive 0 = `40`,
+  drive 1 = `80` (the data sheet only names the SEL1/SEL0 lines) and uses output-port bit 5 (the "optional output") as the side
+  select (both follow the DFS, not a document we hold); the head-load, step and settle delays the chip adds itself; that the
+  not-ready bits latch until a drive-status read (we report them live); the index pulse (bit 4) and write fault (bit 5), not
+  modelled. *Not modelled at all:* scan commands (we return `1E`, a code the data sheet leaves undefined), record lengths
+  other than 256 bytes, the 128-byte single-record opcodes (`12 16 0A 0E 1E`), CRC errors, bad tracks (the specify and special
+  registers store the values only) and the extra step the chip makes when an ID's track does not match.
 - Teletext glyphs are Bedstead's SAA5050 bitmaps (CC0) with the chip's diagonal smoothing; the two interlaced
   fields are shown as a 50% blend on one canvas line rather than as real interlace.
 - Elite's split ragged at launch: pressing f0 loads the flight code from disc (about 18 KB, frames 30-90 of the
